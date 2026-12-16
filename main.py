@@ -1,0 +1,65 @@
+import asyncio
+import re
+
+from fastmcp import Client
+
+from maya.brain import ask
+from maya.hub import hub
+
+# Handled on the laptop: works offline and uses no API quota.
+FAST = {"lock my laptop": "lock_laptop", "battery status": "battery_status"}
+WAKE_RE = re.compile(
+    r"^\s*(?:hey[\s,!.:;-]+maya(?:[\s,!.:;-]+|$)|maya(?:[\s,!.:;-]+|$)|hey[\s,!.:;-]+)",
+    re.IGNORECASE,
+)
+
+
+def parse_command(text: str) -> str:
+    """Strip leading wake phrase/punctuation and normalize command text."""
+    return WAKE_RE.sub("", text.strip()).strip(" ,.!?:;").lower()
+
+
+async def confirm(name, args) -> bool:
+    """Prompt the user via a worker thread before running an unlisted tool."""
+    answer = await asyncio.to_thread(input, f"Run {name} {args}? [y/N] ")
+    return answer.strip().lower() == "y"
+
+
+async def process_turn(text: str, history: list[dict], mcp: Client, confirm_fn=confirm) -> str:
+    """Handle one user command via FAST path or LLM brain, preserving context."""
+    command = parse_command(text)
+    mark = len(history)
+    try:
+        if command in FAST:
+            result = await mcp.call_tool(FAST[command], {})
+            reply = str(result.data) if result.data is not None else ""
+            history.append({"role": "user", "content": text})
+            history.append({"role": "assistant", "content": reply})
+        else:
+            reply = await ask(text, history, mcp, confirm_fn)
+    except Exception as exc:
+        del history[mark:]  # drop the half-finished turn
+        reply = f"That failed: {exc}"
+    users = [i for i, m in enumerate(history) if m["role"] == "user"]
+    if len(users) > 6:
+        del history[: users[-6]]  # keep the last six exchanges
+    return reply
+
+
+async def main() -> None:
+    """Run the Phase 1 typed assistant CLI loop."""
+    history: list[dict] = []
+    async with Client(hub) as mcp:
+        while True:
+            text = (await asyncio.to_thread(input, "You: ")).strip()
+            command = parse_command(text)
+            if command in ("exit", "quit"):
+                break
+            if not command:
+                continue
+            reply = await process_turn(text, history, mcp, confirm)
+            print("Maya:", reply)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
