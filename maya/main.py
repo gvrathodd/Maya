@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import re
 
@@ -5,6 +6,8 @@ from fastmcp import Client
 
 from maya.brain import ask
 from maya.hub import hub
+from maya.skills.notes import cancel_all_tasks
+from maya.voice import Recorder, Speaker, Transcriber
 
 # Handled on the laptop: works offline and uses no API quota.
 FAST: dict[str, tuple[str, dict]] = {
@@ -24,6 +27,22 @@ WAKE_RE = re.compile(
     r"^\s*(?:hey[\s,!.:;-]+maya(?:[\s,!.:;-]+|$)|maya(?:[\s,!.:;-]+|$)|hey[\s,!.:;-]+)",
     re.IGNORECASE,
 )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI flags for typed vs. push-to-talk voice mode."""
+    parser = argparse.ArgumentParser(description="Maya personal laptop assistant")
+    parser.add_argument(
+        "--voice",
+        action="store_true",
+        help="Use Push-to-Talk voice input and spoken replies.",
+    )
+    parser.add_argument(
+        "--no-tts",
+        action="store_true",
+        help="Disable spoken replies in --voice mode (STT testing).",
+    )
+    return parser.parse_args(argv)
 
 
 def parse_command(text: str) -> str:
@@ -59,20 +78,74 @@ async def process_turn(text: str, history: list[dict], mcp: Client, confirm_fn=c
     return reply
 
 
-async def main() -> None:
-    """Run the Phase 1 typed assistant CLI loop."""
+async def _run_typed_loop(history: list[dict], mcp: Client) -> None:
+    while True:
+        text = (await asyncio.to_thread(input, "You: ")).strip()
+        command = parse_command(text)
+        if command in ("exit", "quit"):
+            break
+        if not command:
+            continue
+        reply = await process_turn(text, history, mcp, confirm)
+        print("Maya:", reply)
+
+
+async def _run_voice_loop(history: list[dict], mcp: Client, no_tts: bool) -> None:
+    recorder = Recorder()
+    transcriber = Transcriber()
+    speaker = None if no_tts else Speaker()
+
+    print("Loading voice models...")
+    await asyncio.to_thread(transcriber.load)
+    if speaker is not None:
+        await asyncio.to_thread(speaker.load)
+    print("Maya voice mode ready.")
+
+    while True:
+        start_text = (
+            await asyncio.to_thread(
+                input, "\nPress Enter to talk (or type 'exit' to quit): "
+            )
+        ).strip()
+        if parse_command(start_text) in ("exit", "quit"):
+            break
+
+        audio = await asyncio.to_thread(recorder.record, wait_for_start=False)
+        if audio is None:
+            print("Maya: Didn't catch that (too short or silent).")
+            continue
+
+        text = (await asyncio.to_thread(transcriber.transcribe, audio)).strip()
+        if not text:
+            print("Maya: Didn't catch any speech.")
+            continue
+
+        print(f"You (voice): {text}")
+        command = parse_command(text)
+        if command in ("exit", "quit"):
+            break
+        if not command:
+            continue
+
+        reply = await process_turn(text, history, mcp, confirm)
+        print("Maya:", reply)
+        if speaker is not None and reply:
+            await asyncio.to_thread(speaker.speak, reply)
+
+
+async def main(voice: bool = False, no_tts: bool = False) -> None:
+    """Run Maya in typed mode (default) or Push-to-Talk voice mode."""
     history: list[dict] = []
-    async with Client(hub) as mcp:
-        while True:
-            text = (await asyncio.to_thread(input, "You: ")).strip()
-            command = parse_command(text)
-            if command in ("exit", "quit"):
-                break
-            if not command:
-                continue
-            reply = await process_turn(text, history, mcp, confirm)
-            print("Maya:", reply)
+    try:
+        async with Client(hub) as mcp:
+            if voice:
+                await _run_voice_loop(history, mcp, no_tts=no_tts)
+            else:
+                await _run_typed_loop(history, mcp)
+    finally:
+        cancel_all_tasks()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    cli_args = parse_args()
+    asyncio.run(main(voice=cli_args.voice, no_tts=cli_args.no_tts))

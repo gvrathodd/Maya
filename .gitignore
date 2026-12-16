@@ -4,3 +4,6 @@
 __pycache__/
 .pytest_cache/
 voice_samples/
+*.onnx
+*.onnx.json
+*.wav

@@ -117,8 +117,9 @@ async def run_tool(call, mcp, confirm) -> str:
         return f"Error: {exc}"
 
 
-async def ask(text, history, mcp, confirm, client=make_client) -> str:
+async def ask(text, history, mcp, confirm, client=None) -> str:
     """Run up to 5 tool-calling steps with Gemini primary and Qwen fallback."""
+    client = client or make_client
     tools = [
         {
             "type": "function",
