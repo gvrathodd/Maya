@@ -1,5 +1,6 @@
 import asyncio
 import ctypes
+import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -79,9 +80,13 @@ def test_make_client_reuses_clients():
     q2, q_model_2 = make_client("qwen")
 
     assert g1 is g2
-    assert g_model_1 == g_model_2
+    assert g_model_1 == g_model_2 == os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    assert g1.timeout == 20.0
+    assert g1.max_retries == 1
     assert q1 is q2
-    assert q_model_1 == q_model_2
+    assert q_model_1 == q_model_2 == "qwen"
+    assert q1.timeout == 20.0
+    assert q1.max_retries == 1
     assert g1 is not q1
 
 

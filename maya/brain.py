@@ -17,7 +17,7 @@ PROVIDERS = {  # name: (base_url, api_key, model)
     "gemini": (
         "https://generativelanguage.googleapis.com/v1beta/openai/",
         os.getenv("GEMINI_API_KEY", "missing"),
-        "gemini-3.8-flash",
+        os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
     ),
     "qwen": ("http://127.0.0.1:8080/v1", "local", "qwen"),  # offline fallback
 }
@@ -42,7 +42,10 @@ def make_client(name: str) -> tuple[AsyncOpenAI, str]:
     """Return a cached (AsyncOpenAI, model) pair for the named provider."""
     if name not in _CLIENTS:
         url, key, model = PROVIDERS[name]
-        _CLIENTS[name] = (AsyncOpenAI(base_url=url, api_key=key), model)
+        _CLIENTS[name] = (
+            AsyncOpenAI(base_url=url, api_key=key, timeout=20.0, max_retries=1),
+            model,
+        )
     return _CLIENTS[name]
 
 
