@@ -85,6 +85,13 @@ async def test_try_fast_route_matches_non_destructive_single_commands(
         "open the file",
         "set an alarm for 7 AM",
         "remind me in 10 minutes to stretch",
+        "don't lock my laptop",
+        "do not mute",
+        "never open zen",
+        "can you please lock my laptop later maybe",
+        "open path C:/demo/app.exe",
+        "read my clipboard",
+        "get clipboard",
         "",
     ],
 )

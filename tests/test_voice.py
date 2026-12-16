@@ -114,6 +114,7 @@ def test_transcriber_defaults_and_language_prompt_env_overrides(monkeypatch):
     monkeypatch.delenv("WHISPER_MODEL", raising=False)
     monkeypatch.delenv("WHISPER_LANGUAGE", raising=False)
     monkeypatch.delenv("WHISPER_INITIAL_PROMPT", raising=False)
+    monkeypatch.delenv("WHISPER_HOTWORDS", raising=False)
 
     default_stt = Transcriber()
     assert default_stt.model_name == "small.en"
@@ -143,6 +144,12 @@ def test_transcriber_defaults_and_language_prompt_env_overrides(monkeypatch):
     auto_stt = Transcriber()
     auto_stt.transcribe(np.ones(8000, dtype=np.float32))
     assert "language" not in transcribe_calls[1] or transcribe_calls[1]["language"] is None
+    assert "hotwords" not in transcribe_calls[1]
+
+    monkeypatch.setenv("WHISPER_HOTWORDS", "Pasoori, Raat Bhar, Arijit Singh")
+    hotword_stt = Transcriber()
+    hotword_stt.transcribe(np.ones(8000, dtype=np.float32))
+    assert transcribe_calls[2]["hotwords"] == "Pasoori, Raat Bhar, Arijit Singh"
 
 
 def test_clean_for_speech_strips_markdown_and_urls():

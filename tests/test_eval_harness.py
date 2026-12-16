@@ -146,13 +146,13 @@ async def run_eval(cases: list[dict], client_factory=None) -> list[EvalCaseResul
         history: list[dict] = []
         start = time.perf_counter()
         if client_factory is None:
-            reply = await ask(case["prompt"], history, rec_mcp, lambda *a: False)
+            reply = await ask(case["prompt"], history, rec_mcp, lambda *a: True)
         else:
             reply = await ask(
                 case["prompt"],
                 history,
                 rec_mcp,
-                lambda *a: False,
+                lambda *a: True,
                 client=client_factory(case),
             )
         elapsed = time.perf_counter() - start
@@ -182,9 +182,7 @@ def _completion(**message) -> ChatCompletion:
 
 def _mock_eval_client(case: dict):
     replies = []
-    for idx, (tool_name, args) in enumerate(
-        zip(case["expected_tools"], case.get("expected_args", []))
-    ):
+    if case["expected_tools"]:
         replies.append(
             _completion(
                 tool_calls=[
@@ -193,6 +191,9 @@ def _mock_eval_client(case: dict):
                         "type": "function",
                         "function": {"name": tool_name, "arguments": json.dumps(args)},
                     }
+                    for idx, (tool_name, args) in enumerate(
+                        zip(case["expected_tools"], case.get("expected_args", []))
+                    )
                 ]
             )
         )

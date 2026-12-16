@@ -10,7 +10,7 @@ from urllib.parse import quote_plus, urlparse
 
 from fastmcp import FastMCP
 
-from maya.skills.apps import manage_window, resolve_app_executable
+from maya.skills.apps import find_matching_windows, manage_window, resolve_app_executable
 from maya.skills.system import get_clipboard, set_clipboard
 
 mcp = FastMCP("web")
@@ -99,17 +99,51 @@ def _send_hotkey(modifier_vk: int, key_vk: int) -> None:
     )
 
 
+def _is_target_foreground(target_hwnds: set[int], target_pids: set[int]) -> bool:
+    """Return True if the current Windows foreground window matches a target HWND or PID."""
+    user32 = ctypes.windll.user32
+    fg_hwnd = user32.GetForegroundWindow()
+    if not fg_hwnd:
+        return False
+    if fg_hwnd in target_hwnds:
+        return True
+    pid = ctypes.wintypes.DWORD()
+    user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(pid))
+    return int(pid.value) > 0 and int(pid.value) in target_pids
+
+
 def _navigate_active_tab(url: str, browser: str) -> str:
     """Focus an open browser window and navigate its active tab via Ctrl+L / Ctrl+V / Enter."""
-    focus_res = manage_window(browser, "focus")
-    if focus_res.startswith("No open window found"):
+    matching = find_matching_windows(browser)
+    if not matching:
         exe = resolve_app_executable(browser)
         if not exe:
             return f"Browser '{browser}' is not installed or could not be found."
         subprocess.Popen([exe, url])
         return f"Opened {url} in {browser}"
 
-    time.sleep(0.15)
+    target_hwnds = {hwnd for hwnd, _, _, _ in matching}
+    target_pids = {pid for _, pid, _, _ in matching if pid}
+    manage_window(browser, "focus")
+
+    verified = False
+    deadline = time.monotonic() + 0.4
+    while True:
+        if _is_target_foreground(target_hwnds, target_pids):
+            verified = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+
+    if not verified:
+        exe = resolve_app_executable(browser)
+        if not exe:
+            return f"Browser '{browser}' is not installed or could not be found."
+        subprocess.Popen([exe, url])
+        return f"Opened {url} in {browser}"
+
+    time.sleep(0.05)
     prev_clipboard: str | None = None
     try:
         prev_clipboard = get_clipboard()
@@ -223,20 +257,29 @@ def play_youtube(
     except Exception:
         video_id = None
 
+    chosen = (browser or os.getenv("DEFAULT_BROWSER", "")).strip()
     if video_id:
         watch_url = f"https://www.youtube.com/watch?v={video_id}"
         res = _launch_url(
             watch_url,
             browser,
-            f"Playing YouTube video for {cleaned} ({watch_url})",
+            f"Playing YouTube video: {watch_url}",
             reuse_tab=reuse_tab,
         )
-        return res if "video" in res.lower() or "not installed" in res.lower() else f"Playing YouTube video: {res}"
+        if "not installed" in res.lower() or "could not be found" in res.lower():
+            return res
+        if chosen:
+            return f"Playing YouTube video in {chosen}: {watch_url}"
+        return f"Playing YouTube video: {watch_url}"
 
     res = _launch_url(
         search_url,
         browser,
-        f"Direct video lookup failed; opened YouTube search results for {cleaned}",
+        f"Direct video lookup failed; opened YouTube search: {search_url}",
         reuse_tab=reuse_tab,
     )
-    return res if "search" in res.lower() or "not installed" in res.lower() else f"Fell back to YouTube search: {res}"
+    if "not installed" in res.lower() or "could not be found" in res.lower():
+        return res
+    if chosen:
+        return f"Direct video lookup failed; opened YouTube search in {chosen}: {search_url}"
+    return f"Direct video lookup failed; opened YouTube search: {search_url}"

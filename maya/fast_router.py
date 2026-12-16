@@ -8,7 +8,7 @@ _WAKE_RE = re.compile(
 )
 
 _DESTRUCTIVE_RE = re.compile(
-    r"\b(?:delete|remove|erase|overwrite|replace|force\s+close|kill|terminate)\b",
+    r"\b(?:delete|remove|erase|overwrite|replace|force\s+close|kill|terminate|open\s+path|clipboard)\b",
     re.IGNORECASE,
 )
 
@@ -23,7 +23,7 @@ _BAILOUT_SUBSTRINGS = (
 )
 
 _BAILOUT_WORDS_RE = re.compile(
-    r"\b(?:and|then|on|in|this|it|that)\b",
+    r"\b(?:and|then|on|in|this|it|that|don't|do\s+not|never)\b",
     re.IGNORECASE,
 )
 
@@ -109,27 +109,27 @@ def match_fast_route(text: str) -> tuple[str, dict] | None:
         return ("media_control", {"action": "previous"})
 
     # Volume
-    if m := _SET_VOL_RE.match(cmd):
+    if m := re.fullmatch(_SET_VOL_RE, cmd):
         return ("set_volume", {"level": int(m.group(1))})
-    if m := _ADJ_VOL_RE.match(cmd):
+    if m := re.fullmatch(_ADJ_VOL_RE, cmd):
         direction = m.group(1) or m.group(2) or m.group(3)
         step = int(m.group(4) or 10)
         sign = -1 if direction in ("down", "decrease", "lower") else 1
         return ("adjust_volume", {"delta": sign * step})
-    if m := _MUTE_RE.match(cmd):
+    if m := re.fullmatch(_MUTE_RE, cmd):
         return ("mute_volume", {"mute": m.group(1) == "mute"})
 
     # Brightness
-    if m := _SET_BRI_RE.match(cmd):
+    if m := re.fullmatch(_SET_BRI_RE, cmd):
         return ("set_brightness", {"level": int(m.group(1))})
-    if m := _ADJ_BRI_RE.match(cmd):
+    if m := re.fullmatch(_ADJ_BRI_RE, cmd):
         direction = m.group(1) or m.group(2) or m.group(3)
         step = int(m.group(4) or 10)
         sign = -1 if direction in ("down", "decrease", "lower") else 1
         return ("adjust_brightness", {"delta": sign * step})
 
     # Simple timers
-    if m := _TIMER_RE.match(cmd):
+    if m := re.fullmatch(_TIMER_RE, cmd):
         qty = int(m.group(1))
         unit = m.group(2).lower()
         mult = 1 if unit.startswith("s") else 60 if unit.startswith("m") else 3600
@@ -137,15 +137,15 @@ def match_fast_route(text: str) -> tuple[str, dict] | None:
         return ("set_timer", {"seconds": qty * mult, "label": label})
 
     # Single-app lifecycle
-    if m := _OPEN_APP_RE.match(cmd):
+    if m := re.fullmatch(_OPEN_APP_RE, cmd):
         target = m.group(1).strip()
         if not _NON_APP_TARGET_RE.search(target):
             return ("open_app", {"name": target})
-    if m := _CLOSE_APP_RE.match(cmd):
+    if m := re.fullmatch(_CLOSE_APP_RE, cmd):
         target = m.group(1).strip()
         if not _NON_APP_TARGET_RE.search(target):
             return ("close_app", {"name": target})
-    if m := _MANAGE_WIN_RE.match(cmd):
+    if m := re.fullmatch(_MANAGE_WIN_RE, cmd):
         raw_action, target = m.group(1), m.group(2).strip()
         action = "focus" if raw_action.startswith("switch") else raw_action
         if not _NON_APP_TARGET_RE.search(target):

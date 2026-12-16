@@ -15,7 +15,7 @@ from openai import (
 )
 from openai.types.chat import ChatCompletion
 
-from maya.brain import SAFE, ask, make_client, run_tool, trim_history
+from maya.brain import ACTION_TOOLS, SAFE, ask, make_client, run_tool, trim_history
 from maya.hub import hub
 from maya.main import main, parse_command, process_turn
 
@@ -48,21 +48,31 @@ def fake(*replies, calls_log=None):
 
 CALL = completion(tool_calls=[{
     "id": "c1", "type": "function",
-    "function": {"name": "lock_laptop", "arguments": "{}"},
+    "function": {"name": "battery_status", "arguments": "{}"},
     "extra_content": {"google": {"thought_signature": "sig"}}}])
 
 
 async def test_tool_loop_keeps_signature(monkeypatch):
-    windll = MagicMock()
-    windll.user32.LockWorkStation.return_value = 1
-    monkeypatch.setattr(ctypes, "windll", windll, raising=False)
+    monkeypatch.setattr(
+        "maya.skills.system.psutil.sensors_battery",
+        lambda: SimpleNamespace(percent=85.0, power_plugged=True),
+    )
+    calls_log = []
     history = []
     async with Client(hub) as mcp:
-        reply = await ask("lock it", history, mcp, lambda *a: False,
-                          fake(CALL, completion(content="Done.")))
-    assert reply == "Done."
+        reply = await ask(
+            "battery?",
+            history,
+            mcp,
+            lambda *a: False,
+            fake(CALL, completion(content="85 percent."), calls_log=calls_log),
+        )
+    assert reply == "85 percent."
     assert history[1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "sig"
-    assert "Locked" in history[2]["content"]
+    assert "85%" in history[2]["content"]
+    # Step 2 Gemini request must preserve extra_content thought signature.
+    step2_assistant = calls_log[1][1]["messages"][2]
+    assert step2_assistant["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "sig"
 
 
 async def test_offline_falls_back():
@@ -277,6 +287,8 @@ def test_safe_list_excludes_destructive_tools():
     assert "delete_file" not in SAFE
     assert "overwrite_document" not in SAFE
     assert "force_close_app" not in SAFE
+    assert "open_path" not in SAFE
+    assert "get_clipboard" not in SAFE
     expected_safe = {
         "lock_laptop",
         "battery_status",
@@ -298,10 +310,8 @@ def test_safe_list_excludes_destructive_tools():
         "adjust_brightness",
         "take_screenshot",
         "system_stats",
-        "get_clipboard",
         "set_clipboard",
         "find_files",
-        "open_path",
         "create_document",
         "open_url",
         "web_search",
@@ -346,6 +356,90 @@ async def test_system_prompt_injects_current_datetime_and_browser_honesty_rules(
     assert "reuse_tab=True" in content
     assert "phonetic" in content.lower()
     assert "error" in content.lower()
+    assert "clipboard" in content.lower()
+    assert "screen content" in content.lower()
+
+
+async def test_single_action_tool_skips_second_llm_call(monkeypatch):
+    assert "lock_laptop" in ACTION_TOOLS
+    assert "battery_status" not in ACTION_TOOLS
+
+    windll = MagicMock()
+    windll.user32.LockWorkStation.return_value = 1
+    monkeypatch.setattr(ctypes, "windll", windll, raising=False)
+
+    action_call = completion(
+        tool_calls=[
+            {
+                "id": "a1",
+                "type": "function",
+                "function": {"name": "lock_laptop", "arguments": "{}"},
+            }
+        ]
+    )
+    calls_log = []
+    history = []
+    async with Client(hub) as mcp:
+        reply = await ask(
+            "lock it",
+            history,
+            mcp,
+            lambda *a: False,
+            fake(action_call, calls_log=calls_log),
+        )
+    assert reply == "Locked"
+    assert len(calls_log) == 1
+    assert history[-1] == {"role": "assistant", "content": "Locked"}
+
+
+async def test_action_tool_error_and_multi_tool_still_make_summary_call(monkeypatch):
+    # Tool error inside an ACTION_TOOL still calls Gemini a second time.
+    monkeypatch.setattr(
+        "maya.skills.apps._load_apps",
+        lambda: (_ for _ in ()).throw(RuntimeError("registry failed")),
+    )
+    err_call = completion(
+        tool_calls=[
+            {
+                "id": "e1",
+                "type": "function",
+                "function": {"name": "open_app", "arguments": '{"name": "zen"}'},
+            }
+        ]
+    )
+    err_log = []
+    async with Client(hub) as mcp:
+        err_reply = await ask(
+            "open zen",
+            [],
+            mcp,
+            lambda *a: False,
+            fake(err_call, completion(content="Could not load apps."), calls_log=err_log),
+        )
+    assert err_reply == "Could not load apps."
+    assert len(err_log) == 2
+
+    # Multi-tool response always makes the second summary call.
+    windll = MagicMock()
+    windll.user32.LockWorkStation.return_value = 1
+    monkeypatch.setattr(ctypes, "windll", windll, raising=False)
+    multi_call = completion(
+        tool_calls=[
+            {"id": "m1", "type": "function", "function": {"name": "media_control", "arguments": '{"action": "play_pause"}'}},
+            {"id": "m2", "type": "function", "function": {"name": "lock_laptop", "arguments": "{}"}},
+        ]
+    )
+    multi_log = []
+    async with Client(hub) as mcp:
+        multi_reply = await ask(
+            "pause and lock",
+            [],
+            mcp,
+            lambda *a: False,
+            fake(multi_call, completion(content="Paused and locked."), calls_log=multi_log),
+        )
+    assert multi_reply == "Paused and locked."
+    assert len(multi_log) == 2
 
 
 async def test_fast_media_and_system_shortcuts(monkeypatch):

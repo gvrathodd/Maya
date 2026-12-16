@@ -591,6 +591,22 @@ def force_close_app(name: str) -> str:
     return f"No running process found matching '{name}'."
 
 
+def find_matching_windows(name: str) -> list[tuple[int, int, str, str]]:
+    """Return visible windows matching `name` (or the foreground window for 'this')."""
+    query = name.strip().lower()
+    if not query:
+        return []
+    if query in _THIS_ALIASES:
+        fg = _foreground_window()
+        return [fg] if fg is not None else []
+    terms, requested_mods = _match_terms(name)
+    return [
+        (hwnd, pid, title, proc_name)
+        for hwnd, pid, title, proc_name in _enumerate_windows()
+        if _matches_window(terms, title, proc_name, requested_mods)
+    ]
+
+
 @mcp.tool
 def manage_window(
     name: str,
@@ -615,19 +631,25 @@ def manage_window(
             return f"Restored '{title}' ({proc_name})"
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
-        user32.SetForegroundWindow(hwnd)
+        fg_hwnd = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        attached = False
+        try:
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
         return f"Focused '{title}' ({proc_name})"
 
-    if query in _THIS_ALIASES:
-        fg = _foreground_window()
-        if fg is None:
-            return "No active window found."
-        hwnd, _, title, proc_name = fg
+    matches = find_matching_windows(name)
+    if matches:
+        hwnd, _, title, proc_name = matches[0]
         return _apply(hwnd, title, proc_name)
 
-    terms, requested_mods = _match_terms(name)
-    for hwnd, _, title, proc_name in _enumerate_windows():
-        if _matches_window(terms, title, proc_name, requested_mods):
-            return _apply(hwnd, title, proc_name)
-
+    if query in _THIS_ALIASES:
+        return "No active window found."
     return f"No open window found matching '{name}'."

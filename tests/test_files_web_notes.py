@@ -226,6 +226,10 @@ def test_navigate_active_tab_restores_clipboard_and_sends_keys(monkeypatch):
 
     monkeypatch.setattr("maya.skills.web.time.sleep", lambda _s: None)
     monkeypatch.setattr(
+        "maya.skills.web.find_matching_windows",
+        lambda b: [(555, 2001, "YouTube", f"{b}.exe")],
+    )
+    monkeypatch.setattr(
         "maya.skills.web.manage_window",
         lambda b, action: f"Focused 'YouTube' ({b}.exe)",
     )
@@ -239,6 +243,7 @@ def test_navigate_active_tab_restores_clipboard_and_sends_keys(monkeypatch):
     monkeypatch.setattr("maya.skills.web.set_clipboard", fake_set)
 
     windll = MagicMock()
+    windll.user32.GetForegroundWindow.return_value = 555
     windll.user32.SendInput.side_effect = lambda n, arr, sz: send_calls.append((n, sz)) or n
     monkeypatch.setattr(ctypes, "windll", windll, raising=False)
 
@@ -254,8 +259,47 @@ def test_navigate_active_tab_restores_clipboard_and_sends_keys(monkeypatch):
     assert send_calls[2][0] == 2
 
 
+def test_navigate_active_tab_skips_sendinput_if_focus_not_verified(monkeypatch):
+    popens = []
+    t = {"now": 0.0}
+    monkeypatch.setattr("maya.skills.web.time.monotonic", lambda: t["now"])
+
+    def fake_sleep(dt):
+        t["now"] += dt
+
+    monkeypatch.setattr("maya.skills.web.time.sleep", fake_sleep)
+    monkeypatch.setattr(
+        "maya.skills.web.find_matching_windows",
+        lambda b: [(555, 2001, "YouTube", f"{b}.exe")],
+    )
+    monkeypatch.setattr(
+        "maya.skills.web.manage_window",
+        lambda b, action: f"Focused 'YouTube' ({b}.exe)",
+    )
+    monkeypatch.setattr(
+        "maya.skills.web.resolve_app_executable",
+        lambda b: "C:\\Brave\\brave.exe" if b == "brave" else None,
+    )
+    monkeypatch.setattr(
+        "maya.skills.web.subprocess.Popen",
+        lambda args, **kw: popens.append(args) or MagicMock(),
+    )
+
+    windll = MagicMock()
+    # Foreground remains terminal (hwnd=999, pid=9999), never target browser.
+    windll.user32.GetForegroundWindow.return_value = 999
+    monkeypatch.setattr(ctypes, "windll", windll, raising=False)
+
+    res = _navigate_active_tab("https://netflix.com", "brave")
+
+    windll.user32.SendInput.assert_not_called()
+    assert popens == [["C:\\Brave\\brave.exe", "https://netflix.com"]]
+    assert "brave" in res.lower()
+
+
 def test_navigate_active_tab_falls_back_when_browser_not_open(monkeypatch):
     popens = []
+    monkeypatch.setattr("maya.skills.web.find_matching_windows", lambda b: [])
     monkeypatch.setattr(
         "maya.skills.web.manage_window",
         lambda b, action: f"No open window found matching '{b}'",
@@ -276,16 +320,6 @@ def test_navigate_active_tab_falls_back_when_browser_not_open(monkeypatch):
 
 def test_play_youtube_extracts_videoid_and_handles_reuse_tab_and_fallback(monkeypatch):
     navigated = []
-    opened = []
-    monkeypatch.setattr(
-        "maya.skills.web._navigate_active_tab",
-        lambda url, browser: navigated.append((url, browser)) or f"Navigated {browser} to {url}",
-    )
-    monkeypatch.setattr(
-        "maya.skills.web.open_url",
-        lambda url, browser=None, reuse_tab=False: opened.append((url, browser, reuse_tab))
-        or f"Opened {url}",
-    )
 
     class FakeResp:
         def __init__(self, body: bytes):
@@ -304,16 +338,14 @@ def test_play_youtube_extracts_videoid_and_handles_reuse_tab_and_fallback(monkey
         "maya.skills.web.urllib.request.urlopen",
         lambda req, timeout=5.0: FakeResp(b'<html>"videoId":"AbCdEfGh123"</html>'),
     )
-
-    # Mock open_url directly via _launch_url so play_youtube uses _launch_url / open_url cleanly
     monkeypatch.setattr(
-        "maya.skills.web._launch_url",
-        lambda url, browser, label, reuse_tab=False: (
-            navigated.append((url, browser, reuse_tab)) or f"{label} in {browser}"
-        ),
+        "maya.skills.web._navigate_active_tab",
+        lambda url, browser: navigated.append((url, browser, True))
+        or f"Navigated active {browser} tab to {url}",
     )
+
     res = play_youtube("Pasoori", browser="brave", reuse_tab=True)
-    assert "youtube.com/watch?v=AbCdEfGh123" in res or "video" in res.lower()
+    assert res == "Playing YouTube video in brave: https://www.youtube.com/watch?v=AbCdEfGh123"
     assert navigated[-1] == ("https://www.youtube.com/watch?v=AbCdEfGh123", "brave", True)
 
     # Network timeout falls back to search URL and reports fallback honestly
@@ -322,7 +354,7 @@ def test_play_youtube_extracts_videoid_and_handles_reuse_tab_and_fallback(monkey
 
     monkeypatch.setattr("maya.skills.web.urllib.request.urlopen", fail_open)
     res_fb = play_youtube("Pasoori", browser="brave", reuse_tab=True)
-    assert "search" in res_fb.lower()
+    assert res_fb.startswith("Direct video lookup failed; opened YouTube search in brave:")
     assert navigated[-1] == (
         "https://www.youtube.com/results?search_query=Pasoori",
         "brave",

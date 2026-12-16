@@ -23,6 +23,7 @@ class Transcriber:
         vad_filter: bool = True,
         language: str | None = None,
         initial_prompt: str | None = None,
+        hotwords: str | None = None,
     ) -> None:
         self.model_name = (
             model_name or os.getenv("WHISPER_MODEL", DEFAULT_WHISPER_MODEL)
@@ -45,6 +46,13 @@ class Transcriber:
         else:
             env_prompt = os.getenv("WHISPER_INITIAL_PROMPT", "").strip()
             self.initial_prompt = env_prompt or DEFAULT_INITIAL_PROMPT
+
+        raw_hotwords = (
+            hotwords
+            if hotwords is not None
+            else os.getenv("WHISPER_HOTWORDS", "")
+        ).strip()
+        self.hotwords: str | None = raw_hotwords or None
 
         self._model: WhisperModel | None = None
 
@@ -71,5 +79,7 @@ class Transcriber:
         }
         if not self.model_name.lower().endswith(".en") and self.language is not None:
             kwargs["language"] = self.language
+        if self.hotwords:
+            kwargs["hotwords"] = self.hotwords
         segments, _info = model.transcribe(arr, **kwargs)
         return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()

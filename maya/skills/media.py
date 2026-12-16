@@ -2,6 +2,7 @@ import ctypes
 import difflib
 import os
 import random
+import re
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
@@ -68,6 +69,65 @@ def _pick_device_id(sp: spotipy.Spotify) -> str | None:
     return device["id"]
 
 
+def _clean_title(text: str) -> str:
+    """Normalize a track or artist title for fuzzy ranking."""
+    stripped = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", text)
+    alnum = re.sub(r"[^a-z0-9\s]", " ", stripped.lower())
+    return " ".join(alnum.split())
+
+
+def _pick_best_track(query: str, items: list[dict]) -> dict:
+    """Rank candidate Spotify tracks by title match and optional artist match."""
+    parts = re.split(r"\s+by\s+", query.strip(), maxsplit=1, flags=re.IGNORECASE)
+    title_query = _clean_title(parts[0])
+    artist_query = _clean_title(parts[1]) if len(parts) > 1 else ""
+    q_words = set(title_query.split())
+
+    best_item = items[0]
+    best_total = float("-inf")
+    best_title_score = 0.0
+
+    for idx, item in enumerate(items):
+        clean_name = _clean_title(str(item.get("name") or ""))
+        title_score = 0.0
+        if title_query and clean_name:
+            if clean_name == title_query:
+                title_score = 100.0
+            elif clean_name.startswith(title_query) or title_query in clean_name:
+                extra_len = max(0, len(clean_name) - len(title_query))
+                title_score = 60.0 + max(0.0, 10.0 - extra_len * 0.2)
+            else:
+                name_words = set(clean_name.split())
+                overlap = q_words & name_words
+                if overlap and q_words:
+                    title_score = 40.0 * (len(overlap) / len(q_words))
+                else:
+                    ratio = difflib.SequenceMatcher(None, title_query, clean_name).ratio()
+                    if ratio >= 0.6:
+                        title_score = 20.0 * ratio
+
+        artist_score = 0.0
+        if artist_query:
+            artist_names = [
+                _clean_title(str(a.get("name") or ""))
+                for a in (item.get("artists") or [])
+            ]
+            if any(
+                artist_query == a or artist_query in a or a in artist_query
+                for a in artist_names
+                if a
+            ):
+                artist_score = 25.0
+
+        total = title_score + artist_score - idx * 0.001
+        if total > best_total:
+            best_total = total
+            best_item = item
+            best_title_score = title_score
+
+    return best_item if best_title_score > 0.0 else items[0]
+
+
 @mcp.tool
 def play_song(query: str) -> str:
     """Play a song on Spotify. query is the title, plus artist or film if given."""
@@ -75,15 +135,16 @@ def play_song(query: str) -> str:
         os.startfile("spotify:search:" + quote(query))
         return "Opened the search results. The user has to press play."
     sp = _spotify_client()
-    hits = sp.search(q=query, type="track", limit=1)["tracks"]["items"]
+    hits = sp.search(q=query, type="track", limit=10)["tracks"]["items"]
     if not hits:
         return "No song found"
     device_id = _pick_device_id(sp)
     if not device_id:
         os.startfile("spotify:")
         return "Spotify was closed. I opened it. Ask again in a few seconds."
-    sp.start_playback(device_id=device_id, uris=[hits[0]["uri"]])
-    return f"Playing {hits[0]['name']} by {hits[0]['artists'][0]['name']}"
+    best = _pick_best_track(query, hits)
+    sp.start_playback(device_id=device_id, uris=[best["uri"]])
+    return f"Playing {best['name']} by {best['artists'][0]['name']}"
 
 
 @mcp.tool

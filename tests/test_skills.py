@@ -351,6 +351,52 @@ def test_play_song_premium_no_devices_opens_spotify(monkeypatch, tmp_path):
     assert started == ["spotify:"]
 
 
+def test_play_song_ranks_title_and_artist_matches_over_popular_unrelated(monkeypatch, tmp_path):
+    monkeypatch.setenv("SPOTIFY_PREMIUM", "yes")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+
+    sp_mock = MagicMock()
+    sp_mock.devices.return_value = {"devices": [{"id": "pc-1", "type": "Computer"}]}
+    sp_mock.search.return_value = {
+        "tracks": {
+            "items": [
+                {
+                    "uri": "spotify:track:wrong",
+                    "name": "Sooraj Dooba Hain",
+                    "artists": [{"name": "Arijit Singh"}],
+                },
+                {
+                    "uri": "spotify:track:right",
+                    "name": 'Raat Bhar (From "Heropanti")',
+                    "artists": [{"name": "Arijit Singh"}],
+                },
+                {
+                    "uri": "spotify:track:shreya",
+                    "name": "Raat Bhar",
+                    "artists": [{"name": "Shreya Ghoshal"}],
+                },
+            ]
+        }
+    }
+
+    monkeypatch.setattr("maya.skills.media.SpotifyOAuth", lambda **kw: "fake-auth")
+    monkeypatch.setattr("maya.skills.media.spotipy.Spotify", lambda auth_manager: sp_mock)
+
+    res1 = play_song("Raat Bhar")
+    assert res1 == 'Playing Raat Bhar (From "Heropanti") by Arijit Singh'
+    sp_mock.search.assert_called_with(q="Raat Bhar", type="track", limit=10)
+    sp_mock.start_playback.assert_called_with(device_id="pc-1", uris=["spotify:track:right"])
+
+    # Artist boost when query specifies "by <artist>"
+    res2 = play_song("Raat Bhar by Shreya Ghoshal")
+    assert res2 == "Playing Raat Bhar by Shreya Ghoshal"
+    sp_mock.start_playback.assert_called_with(device_id="pc-1", uris=["spotify:track:shreya"])
+
+    # Fallback to items[0] if no candidate matches the title
+    res3 = play_song("Totally Different Song")
+    assert res3 == "Playing Sooraj Dooba Hain by Arijit Singh"
+
+
 async def test_hub_mounts_phase1_and_phase2_tools():
     async with Client(hub) as mcp:
         names = {t.name for t in await mcp.list_tools()}
