@@ -1,6 +1,8 @@
+import inspect
 import os
 import queue
 import re
+import threading
 import time
 import winsound
 from collections import deque
@@ -79,8 +81,19 @@ class VADRecorder:
         self.min_samples = int(sample_rate * min_sec)
         self._detector = speech_fn or _SileroDetector()
 
-    def record_utterance(self, idle_timeout: float | None = None) -> np.ndarray | None:
+    def record_utterance(
+        self,
+        idle_timeout: float | None = None,
+        stop_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
+        on_speech_start: Callable[[], None] | None = None,
+    ) -> np.ndarray | None:
         """Capture one utterance starting on speech and stopping after silence_sec."""
+        if (stop_event is not None and stop_event.is_set()) or (
+            pause_event is not None and pause_event.is_set()
+        ):
+            return None
+
         if hasattr(self._detector, "reset"):
             self._detector.reset()
 
@@ -102,6 +115,10 @@ class VADRecorder:
             callback=_callback,
         ):
             while True:
+                if (stop_event is not None and stop_event.is_set()) or (
+                    pause_event is not None and pause_event.is_set()
+                ):
+                    return None
                 try:
                     frame = frame_queue.get(timeout=0.05)
                 except queue.Empty:
@@ -117,6 +134,8 @@ class VADRecorder:
                 if not triggered:
                     if is_speech:
                         triggered = True
+                        if on_speech_start is not None:
+                            on_speech_start()
                         captured.extend(pre_roll)
                         captured.append(frame)
                         trailing_silence = 0
@@ -165,6 +184,9 @@ class WakeListener:
         wake_model: str | None = None,
         followup_window_sec: float | None = None,
         wake_threshold: float = 0.5,
+        stop_event: threading.Event | None = None,
+        pause_event: threading.Event | None = None,
+        on_state_change: Callable[[str], None] | None = None,
     ) -> None:
         self.vad = vad or VADRecorder()
         self.transcriber = transcriber
@@ -179,7 +201,45 @@ class WakeListener:
             followup_window_sec = float(os.getenv("FOLLOWUP_WINDOW_SEC", "8"))
         self.followup_window_sec = followup_window_sec
         self.wake_threshold = wake_threshold
+        self.stop_event = stop_event
+        self.pause_event = pause_event
+        self.on_state_change = on_state_change
         self._oww_model = None
+
+    def _emit_state(self, state: str) -> None:
+        if self.on_state_change is not None:
+            self.on_state_change(state)
+
+    def _should_stop(self) -> bool:
+        return self.stop_event is not None and self.stop_event.is_set()
+
+    def _is_paused(self) -> bool:
+        return self.pause_event is not None and self.pause_event.is_set()
+
+    def _wait_while_paused(self) -> bool:
+        while not self._should_stop() and self._is_paused():
+            self._emit_state("muted")
+            if self.stop_event is not None:
+                self.stop_event.wait(0.1)
+            else:
+                time.sleep(0.1)
+        return not self._should_stop()
+
+    def _record_utterance(self, idle_timeout: float | None = None) -> np.ndarray | None:
+        params = inspect.signature(self.vad.record_utterance).parameters
+        has_varkw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        kwargs: dict = {}
+        if idle_timeout is not None or "idle_timeout" in params:
+            kwargs["idle_timeout"] = idle_timeout
+        if has_varkw or "stop_event" in params:
+            kwargs["stop_event"] = self.stop_event
+        if has_varkw or "pause_event" in params:
+            kwargs["pause_event"] = self.pause_event
+        if has_varkw or "on_speech_start" in params:
+            kwargs["on_speech_start"] = lambda: self._emit_state("listening")
+        return self.vad.record_utterance(**kwargs)
 
     def _beep_if_enabled(self) -> None:
         if os.getenv("MAYA_BEEP", "yes").strip().lower() in ("yes", "true", "1", "on"):
@@ -191,7 +251,7 @@ class WakeListener:
             self._oww_model = OWWModel(wakeword_model_paths=[path])
         return self._oww_model
 
-    def _wait_for_oww_wake(self) -> None:
+    def _wait_for_oww_wake(self) -> bool:
         model = self._get_oww_model()
         frame_queue: queue.Queue[np.ndarray] = queue.Queue()
 
@@ -205,7 +265,7 @@ class WakeListener:
             blocksize=1280,
             callback=_callback,
         ):
-            while True:
+            while not self._should_stop() and not self._is_paused():
                 try:
                     frame = frame_queue.get(timeout=0.1)
                 except queue.Empty:
@@ -213,10 +273,11 @@ class WakeListener:
                 scores = model.predict(frame)
                 if max(scores.values(), default=0.0) >= self.wake_threshold:
                     model.reset()
-                    return
+                    return True
+        return False
 
     def _capture_followup_with_audio(self) -> tuple[str | None, np.ndarray | None]:
-        audio = self.vad.record_utterance(idle_timeout=self.followup_window_sec)
+        audio = self._record_utterance(idle_timeout=self.followup_window_sec)
         if audio is None:
             return None, None
         text = self.transcriber.transcribe(audio).strip()
@@ -231,18 +292,38 @@ class WakeListener:
         self, in_followup: bool = False
     ) -> tuple[str | None, np.ndarray | None]:
         """Listen for a command and return (command_text, raw_float32_audio)."""
+        if not self._wait_while_paused():
+            return None, None
+
         if in_followup:
+            self._emit_state("idle")
             return self._capture_followup_with_audio()
 
         if self.engine == "oww":
-            self._wait_for_oww_wake()
-            self._beep_if_enabled()
-            if self.speaker is not None:
-                self.speaker.speak("Yes?")
-            return self._capture_followup_with_audio()
+            while not self._should_stop():
+                if not self._wait_while_paused():
+                    return None, None
+                self._emit_state("idle")
+                if not self._wait_for_oww_wake():
+                    continue
+                self._emit_state("listening")
+                self._beep_if_enabled()
+                if self.speaker is not None:
+                    self._emit_state("speaking")
+                    self.speaker.speak("Yes?")
+                self._emit_state("idle")
+                return self._capture_followup_with_audio()
+            return None, None
 
-        while True:
-            audio = self.vad.record_utterance()
+        while not self._should_stop():
+            if not self._wait_while_paused():
+                return None, None
+            self._emit_state("idle")
+            audio = self._record_utterance()
+            if self._should_stop():
+                return None, None
+            if self._is_paused():
+                continue
             if audio is None:
                 continue
             text = self.transcriber.transcribe(audio).strip()
@@ -255,8 +336,11 @@ class WakeListener:
             if remainder:
                 return remainder, audio
             if self.speaker is not None:
+                self._emit_state("speaking")
                 self.speaker.speak("Yes?")
+            self._emit_state("idle")
             return self._capture_followup_with_audio()
+        return None, None
 
     def listen_for_command(self, in_followup: bool = False) -> str | None:
         """Listen for a command via follow-up window or wake phrase/model."""

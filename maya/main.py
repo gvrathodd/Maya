@@ -1,7 +1,9 @@
 import argparse
 import asyncio
+import logging
 import os
 import re
+import threading
 import time
 
 import numpy as np
@@ -11,6 +13,7 @@ from fastmcp import Client
 from maya.brain import ask, trim_history
 from maya.fast_router import normalize_command, try_fast_route
 from maya.hub import hub
+from maya.runtime import SessionStats
 from maya.skills.notes import cancel_all_tasks
 from maya.voice import (
     Recorder,
@@ -87,9 +90,14 @@ async def process_turn(
     mcp: Client,
     confirm_fn=confirm,
     audio: np.ndarray | None = None,
+    stats: SessionStats | None = None,
 ) -> str:
     """Handle one user command via offline router or LLM brain, preserving context."""
     mark = len(history)
+    started = time.perf_counter()
+    route = "FAST"
+    error_msg: str | None = None
+    logger = logging.getLogger("maya")
     try:
         handled, fast_reply = await try_fast_route(text, mcp)
         if handled:
@@ -97,6 +105,7 @@ async def process_turn(
             history.append({"role": "user", "content": text})
             history.append({"role": "assistant", "content": reply})
         else:
+            route = "Gemini"
             audio_b64 = (
                 encode_wav_base64(audio)
                 if (audio is not None and should_attach_audio(text))
@@ -105,7 +114,20 @@ async def process_turn(
             reply = await ask(text, history, mcp, confirm_fn, audio_wav_b64=audio_b64)
     except Exception as exc:
         del history[mark:]  # drop the half-finished turn
+        error_msg = str(exc) or type(exc).__name__
+        logger.exception("Turn failed for command=%r", text)
         reply = f"That failed: {exc}"
+    latency_ms = (time.perf_counter() - started) * 1000.0
+    if stats is not None:
+        stats.record_turn(
+            route,
+            latency_ms=latency_ms,
+            command=text,
+            error=error_msg,
+            logger=logger,
+        )
+    elif logger.handlers and not error_msg:
+        logger.info("route=%s latency=%.1fms command=%r", route, latency_ms, text)
     trim_history(history)
     return reply
 
@@ -177,19 +199,46 @@ def _listen_once(listener: WakeListener, in_followup: bool) -> tuple[str | None,
     return listener.listen_for_command(in_followup=in_followup), None
 
 
-async def _run_hands_free_loop(history: list[dict], mcp: Client, no_tts: bool) -> None:
+async def _run_hands_free_loop(
+    history: list[dict],
+    mcp: Client,
+    no_tts: bool,
+    confirm_fn_factory=None,
+    stop_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,
+    on_state_change=None,
+    stats: SessionStats | None = None,
+) -> None:
     transcriber, speaker = await _load_voice_io(no_tts)
     listener = WakeListener(transcriber=transcriber, speaker=speaker)
-    voice_confirm = _make_voice_confirm(speaker)
+    if stop_event is not None:
+        listener.stop_event = stop_event
+    if pause_event is not None:
+        listener.pause_event = pause_event
+    if on_state_change is not None:
+        listener.on_state_change = on_state_change
+
+    voice_confirm = (
+        confirm_fn_factory(speaker)
+        if confirm_fn_factory is not None
+        else _make_voice_confirm(speaker)
+    )
     last_reply_at: float | None = None
 
+    def _set_state(state: str) -> None:
+        if on_state_change is not None:
+            on_state_change(state)
+
     print("Listening for 'Hey Maya'... (Ctrl+C to quit)")
-    while True:
+    _set_state("muted" if (pause_event is not None and pause_event.is_set()) else "idle")
+    while stop_event is None or not stop_event.is_set():
         in_followup = (
             last_reply_at is not None
             and (time.monotonic() - last_reply_at) <= listener.followup_window_sec
         )
         text, audio = await asyncio.to_thread(_listen_once, listener, in_followup)
+        if stop_event is not None and stop_event.is_set():
+            break
         if not text:
             last_reply_at = None
             continue
@@ -201,11 +250,15 @@ async def _run_hands_free_loop(history: list[dict], mcp: Client, no_tts: bool) -
         if not command:
             continue
 
-        reply = await process_turn(text, history, mcp, voice_confirm, audio=audio)
+        _set_state("speaking")
+        reply = await process_turn(
+            text, history, mcp, voice_confirm, audio=audio, stats=stats
+        )
         print("Maya:", reply)
         if speaker is not None and reply:
             await asyncio.to_thread(speaker.speak, reply)
         last_reply_at = time.monotonic()
+        _set_state("muted" if (pause_event is not None and pause_event.is_set()) else "idle")
 
 
 async def main(
