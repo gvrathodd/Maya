@@ -1,0 +1,268 @@
+import asyncio
+import ctypes
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import httpx2
+import pytest
+from fastmcp import Client
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    InternalServerError,
+    RateLimitError,
+)
+from openai.types.chat import ChatCompletion
+
+from maya.brain import ask, make_client, run_tool
+from maya.hub import hub
+from maya.main import main, parse_command, process_turn
+
+
+def completion(**message):
+    return ChatCompletion.model_validate({
+        "id": "x", "object": "chat.completion", "created": 0, "model": "m",
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "message": {"role": "assistant", **message}}]})
+
+
+def fake(*replies, calls_log=None):
+    queue = list(replies)
+
+    def get_client(name):
+        async def create(**kwargs):
+            if calls_log is not None:
+                calls_log.append((name, kwargs))
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        llm = SimpleNamespace(chat=SimpleNamespace(
+            completions=SimpleNamespace(create=create)))
+        return llm, name
+
+    return get_client
+
+
+CALL = completion(tool_calls=[{
+    "id": "c1", "type": "function",
+    "function": {"name": "lock_laptop", "arguments": "{}"},
+    "extra_content": {"google": {"thought_signature": "sig"}}}])
+
+
+async def test_tool_loop_keeps_signature(monkeypatch):
+    windll = MagicMock()
+    windll.user32.LockWorkStation.return_value = 1
+    monkeypatch.setattr(ctypes, "windll", windll, raising=False)
+    history = []
+    async with Client(hub) as mcp:
+        reply = await ask("lock it", history, mcp, lambda *a: False,
+                          fake(CALL, completion(content="Done.")))
+    assert reply == "Done."
+    assert history[1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "sig"
+    assert "Locked" in history[2]["content"]
+
+
+async def test_offline_falls_back():
+    down = APIConnectionError(request=httpx2.Request("POST", "http://x"))
+    async with Client(hub) as mcp:
+        reply = await ask("hi", [], mcp, lambda *a: False,
+                          fake(down, completion(content="Hello.")))
+    assert reply == "Hello."
+
+
+def test_make_client_reuses_clients():
+    g1, g_model_1 = make_client("gemini")
+    g2, g_model_2 = make_client("gemini")
+    q1, q_model_1 = make_client("qwen")
+    q2, q_model_2 = make_client("qwen")
+
+    assert g1 is g2
+    assert g_model_1 == g_model_2
+    assert q1 is q2
+    assert q_model_1 == q_model_2
+    assert g1 is not q1
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: APIConnectionError(request=httpx2.Request("POST", "http://x")),
+        lambda: APITimeoutError(request=httpx2.Request("POST", "http://x")),
+        lambda: RateLimitError(
+            "rate limit",
+            response=httpx2.Response(429, request=httpx2.Request("POST", "http://x")),
+            body=None,
+        ),
+        lambda: InternalServerError(
+            "server error",
+            response=httpx2.Response(500, request=httpx2.Request("POST", "http://x")),
+            body=None,
+        ),
+    ],
+)
+async def test_fallback_on_retriable_errors(exc_factory):
+    calls_log = []
+    async with Client(hub) as mcp:
+        reply = await ask(
+            "hi",
+            [],
+            mcp,
+            lambda *a: False,
+            fake(exc_factory(), completion(content="Fallback ok."), calls_log=calls_log),
+        )
+    assert reply == "Fallback ok."
+    assert [name for name, _ in calls_log] == ["gemini", "qwen"]
+
+
+async def test_fallback_strips_extra_content_for_qwen_without_mutating_history(monkeypatch):
+    monkeypatch.setattr(
+        "maya.skills.system.psutil.sensors_battery",
+        lambda: SimpleNamespace(percent=90.0, power_plugged=True),
+    )
+    history = [
+        {"role": "user", "content": "lock it"},
+        {
+            "role": "assistant",
+            "extra_content": {"google": {"thought_signature": "msg-sig"}},
+            "tool_calls": [
+                {
+                    "id": "prev-1",
+                    "type": "function",
+                    "function": {"name": "lock_laptop", "arguments": "{}"},
+                    "extra_content": {"google": {"thought_signature": "tc-sig"}},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "prev-1", "content": '"Locked"'},
+        {"role": "assistant", "content": "Locked."},
+    ]
+    qwen_tool_call = completion(
+        tool_calls=[
+            {
+                "id": "q1",
+                "type": "function",
+                "function": {"name": "battery_status", "arguments": "{}"},
+            }
+        ]
+    )
+    calls_log = []
+    down = APIConnectionError(request=httpx2.Request("POST", "http://x"))
+
+    async with Client(hub) as mcp:
+        reply = await ask(
+            "battery?",
+            history,
+            mcp,
+            lambda *a: False,
+            fake(down, qwen_tool_call, completion(content="90%, charging."), calls_log=calls_log),
+        )
+
+    assert reply == "90%, charging."
+    # Gemini saw original history on first attempt; Qwen saw stripped messages on both steps.
+    qwen_calls = [kwargs for provider, kwargs in calls_log if provider == "qwen"]
+    assert len(qwen_calls) == 2
+    for kwargs in qwen_calls:
+        for msg in kwargs["messages"]:
+            assert "extra_content" not in msg
+            for tc in msg.get("tool_calls") or []:
+                assert "extra_content" not in tc
+    # Original history still preserves Gemini's extra_content.
+    assert history[1]["extra_content"]["google"]["thought_signature"] == "msg-sig"
+    assert history[1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "tc-sig"
+
+
+async def test_run_tool_falls_back_to_text_content_when_structured_none():
+    call = SimpleNamespace(
+        function=SimpleNamespace(name="battery_status", arguments="{}")
+    )
+
+    class FakeMCP:
+        async def call_tool(self, name, args):
+            return SimpleNamespace(
+                structured_content=None,
+                content=[
+                    SimpleNamespace(type="text", text="line 1"),
+                    SimpleNamespace(type="text", text="line 2"),
+                ],
+            )
+
+    result = await run_tool(call, FakeMCP(), lambda *a: False)
+    assert result == "line 1\nline 2"
+
+
+async def test_run_tool_enforces_confirmation_for_unsafe_tool():
+    call = SimpleNamespace(
+        function=SimpleNamespace(name="unlisted_tool", arguments='{"x": 1}')
+    )
+    called = []
+
+    class FakeMCP:
+        async def call_tool(self, name, args):
+            called.append((name, args))
+            return SimpleNamespace(structured_content={"ok": True}, content=[])
+
+    declined = await run_tool(call, FakeMCP(), lambda name, args: False)
+    assert declined == "The user declined this action."
+    assert called == []
+
+    async def async_confirm(name, args):
+        return name == "unlisted_tool" and args == {"x": 1}
+
+    approved = await run_tool(call, FakeMCP(), async_confirm)
+    assert approved == '{"ok": true}'
+    assert called == [("unlisted_tool", {"x": 1})]
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("Hey, Maya, lock my laptop", "lock my laptop"),
+        ("Hey Maya! Battery status?", "battery status"),
+        ("Maya: lock my laptop.", "lock my laptop"),
+        ("Hey, lock my laptop", "lock my laptop"),
+        ("Hey, Maya!", ""),
+        ("Maya", ""),
+        ("Hey", "hey"),
+        ("Maya's notes", "maya's notes"),
+        ("Hey, Maya, quit!", "quit"),
+    ],
+)
+def test_parse_command_strips_wake_phrases(raw, expected):
+    assert parse_command(raw) == expected
+
+
+async def test_fast_command_appends_to_history(monkeypatch):
+    monkeypatch.setattr(
+        "maya.skills.system.psutil.sensors_battery",
+        lambda: SimpleNamespace(percent=77.0, power_plugged=True),
+    )
+    history = []
+    async with Client(hub) as mcp:
+        reply = await process_turn(
+            "Hey, Maya, battery status", history, mcp, lambda *a: False
+        )
+    assert reply == "77%, charging"
+    assert history == [
+        {"role": "user", "content": "Hey, Maya, battery status"},
+        {"role": "assistant", "content": "77%, charging"},
+    ]
+
+
+async def test_main_uses_to_thread_for_input(monkeypatch):
+    recorded = []
+    real_to_thread = asyncio.to_thread
+
+    async def spy_to_thread(func, *args, **kwargs):
+        recorded.append((func, args))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", spy_to_thread)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "Hey, Maya, exit")
+
+    await main()
+
+    assert len(recorded) == 1
+    assert recorded[0][0] is input
+    assert recorded[0][1] == ("You: ",)
