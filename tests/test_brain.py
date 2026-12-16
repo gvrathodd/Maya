@@ -276,17 +276,25 @@ async def test_main_uses_to_thread_for_input(monkeypatch):
 def test_safe_list_excludes_destructive_tools():
     assert "delete_file" not in SAFE
     assert "overwrite_document" not in SAFE
+    assert "force_close_app" not in SAFE
     expected_safe = {
         "lock_laptop",
         "battery_status",
         "open_app",
+        "list_open_apps",
+        "close_app",
+        "manage_window",
         "play_song",
+        "media_control",
         "get_volume",
         "set_volume",
+        "adjust_volume",
         "mute_volume",
         "get_brightness",
         "set_brightness",
+        "adjust_brightness",
         "take_screenshot",
+        "system_stats",
         "find_files",
         "open_path",
         "create_document",
@@ -298,3 +306,33 @@ def test_safe_list_excludes_destructive_tools():
         "set_reminder",
     }
     assert expected_safe.issubset(SAFE)
+
+
+async def test_fast_media_and_system_shortcuts(monkeypatch):
+    async def fail_ask(*args, **kwargs):
+        raise AssertionError("FAST command should not call ask()")
+
+    monkeypatch.setattr("maya.main.ask", fail_ask)
+    windll = MagicMock()
+    monkeypatch.setattr(ctypes, "windll", windll, raising=False)
+    gb = 1024**3
+    monkeypatch.setattr("maya.skills.system.psutil.cpu_percent", lambda interval=0.1: 12.0)
+    monkeypatch.setattr(
+        "maya.skills.system.psutil.virtual_memory",
+        lambda: SimpleNamespace(used=4 * gb, total=16 * gb, percent=25.0),
+    )
+    monkeypatch.setattr(
+        "maya.skills.system.psutil.disk_usage",
+        lambda path: SimpleNamespace(free=100 * gb, total=200 * gb),
+    )
+
+    history = []
+    async with Client(hub) as mcp:
+        r1 = await process_turn("Hey, Maya, pause music", history, mcp, lambda *a: False)
+        r2 = await process_turn("next track", history, mcp, lambda *a: False)
+        r3 = await process_turn("system stats", history, mcp, lambda *a: False)
+
+    assert "play_pause" in r1
+    assert "next" in r2
+    assert "CPU: 12%" in r3
+    assert len(history) == 6

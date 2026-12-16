@@ -69,6 +69,18 @@ def set_volume(level: int) -> str:
 
 
 @mcp.tool
+def adjust_volume(delta: int) -> str:
+    """Adjust speaker volume by a signed delta (e.g. +15 or -20), clamped to 0-100."""
+    def _adjust(endpoint):
+        current = round(endpoint.GetMasterVolumeLevelScalar() * 100)
+        new_level = max(0, min(100, current + delta))
+        endpoint.SetMasterVolumeLevelScalar(new_level / 100.0, None)
+        return f"Volume adjusted to {new_level}%"
+
+    return _with_endpoint_volume(_adjust)
+
+
+@mcp.tool
 def mute_volume(mute: bool) -> str:
     """Mute or unmute the laptop speakers."""
     def _write(endpoint):
@@ -97,6 +109,17 @@ def set_brightness(level: int) -> str:
 
 
 @mcp.tool
+def adjust_brightness(delta: int) -> str:
+    """Adjust display brightness by a signed delta (e.g. +15 or -20), clamped to 0-100."""
+    levels = sbc.get_brightness()
+    if not levels or levels[0] is None:
+        return "Could not read brightness"
+    new_level = max(0, min(100, int(levels[0]) + delta))
+    sbc.set_brightness(new_level)
+    return f"Brightness adjusted to {new_level}%"
+
+
+@mcp.tool
 def take_screenshot(filename: str | None = None) -> str:
     """Capture the primary monitor and save a PNG into ~/Pictures/MayaScreenshots/."""
     out_dir = Path.home() / "Pictures" / "MayaScreenshots"
@@ -116,3 +139,18 @@ def take_screenshot(filename: str | None = None) -> str:
         img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
         img.save(out_path, format="PNG")
     return f"Saved screenshot to {out_path}"
+
+
+@mcp.tool
+def system_stats() -> str:
+    """Report CPU usage percentage, RAM usage, and primary disk free space."""
+    cpu = psutil.cpu_percent(interval=0.1)
+    vm = psutil.virtual_memory()
+    drive = Path.home().anchor or "C:\\"
+    disk = psutil.disk_usage(drive)
+    gb = 1024**3
+    return (
+        f"CPU: {cpu:.0f}%, "
+        f"RAM: {vm.used / gb:.1f}/{vm.total / gb:.1f} GB ({vm.percent:.0f}%), "
+        f"Disk ({drive}): {disk.free / gb:.1f}/{disk.total / gb:.1f} GB free"
+    )

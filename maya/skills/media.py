@@ -1,5 +1,7 @@
+import ctypes
 import os
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 
 import spotipy
@@ -7,6 +9,13 @@ from fastmcp import FastMCP
 from spotipy.oauth2 import SpotifyOAuth
 
 mcp = FastMCP("media")
+
+MEDIA_KEYS = {
+    "play_pause": 0xB3,  # VK_MEDIA_PLAY_PAUSE
+    "next": 0xB0,        # VK_MEDIA_NEXT_TRACK
+    "previous": 0xB1,    # VK_MEDIA_PREV_TRACK
+}
+KEYEVENTF_KEYUP = 0x0002
 
 
 def _spotify_cache_path() -> Path:
@@ -38,3 +47,13 @@ def play_song(query: str) -> str:
     device = next((d for d in devices if d["type"] == "Computer"), devices[0])
     sp.start_playback(device_id=device["id"], uris=[hits[0]["uri"]])
     return f"Playing {hits[0]['name']} by {hits[0]['artists'][0]['name']}"
+
+
+@mcp.tool
+def media_control(action: Literal["play_pause", "next", "previous"]) -> str:
+    """Control active media playback (Spotify, YouTube, players) via Windows media keys."""
+    vk = MEDIA_KEYS[action]
+    user32 = ctypes.windll.user32
+    user32.keybd_event(vk, 0, 0, 0)
+    user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+    return f"Media action: {action}"

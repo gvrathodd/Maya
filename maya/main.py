@@ -7,7 +7,19 @@ from maya.brain import ask
 from maya.hub import hub
 
 # Handled on the laptop: works offline and uses no API quota.
-FAST = {"lock my laptop": "lock_laptop", "battery status": "battery_status"}
+FAST: dict[str, tuple[str, dict]] = {
+    "lock my laptop": ("lock_laptop", {}),
+    "battery status": ("battery_status", {}),
+    "pause": ("media_control", {"action": "play_pause"}),
+    "pause music": ("media_control", {"action": "play_pause"}),
+    "play pause": ("media_control", {"action": "play_pause"}),
+    "resume music": ("media_control", {"action": "play_pause"}),
+    "next track": ("media_control", {"action": "next"}),
+    "next song": ("media_control", {"action": "next"}),
+    "previous track": ("media_control", {"action": "previous"}),
+    "system stats": ("system_stats", {}),
+    "what is open": ("list_open_apps", {}),
+}
 WAKE_RE = re.compile(
     r"^\s*(?:hey[\s,!.:;-]+maya(?:[\s,!.:;-]+|$)|maya(?:[\s,!.:;-]+|$)|hey[\s,!.:;-]+)",
     re.IGNORECASE,
@@ -31,7 +43,8 @@ async def process_turn(text: str, history: list[dict], mcp: Client, confirm_fn=c
     mark = len(history)
     try:
         if command in FAST:
-            result = await mcp.call_tool(FAST[command], {})
+            tool_name, tool_args = FAST[command]
+            result = await mcp.call_tool(tool_name, tool_args)
             reply = str(result.data) if result.data is not None else ""
             history.append({"role": "user", "content": text})
             history.append({"role": "assistant", "content": reply})

@@ -10,9 +10,18 @@ from fastmcp import Client
 
 from maya.hub import hub
 from maya.skills import apps as apps_skill
-from maya.skills.apps import open_app
-from maya.skills.media import play_song
+from maya.skills.apps import (
+    PROTECTED_PROCESSES,
+    close_app,
+    force_close_app,
+    list_open_apps,
+    manage_window,
+    open_app,
+)
+from maya.skills.media import media_control, play_song
 from maya.skills.system import (
+    adjust_brightness,
+    adjust_volume,
     battery_status,
     get_brightness,
     get_volume,
@@ -20,6 +29,7 @@ from maya.skills.system import (
     mute_volume,
     set_brightness,
     set_volume,
+    system_stats,
     take_screenshot,
 )
 
@@ -337,12 +347,20 @@ async def test_hub_mounts_phase1_and_phase2_tools():
         "battery_status",
         "get_volume",
         "set_volume",
+        "adjust_volume",
         "mute_volume",
         "get_brightness",
         "set_brightness",
+        "adjust_brightness",
         "take_screenshot",
+        "system_stats",
         "open_app",
+        "list_open_apps",
+        "close_app",
+        "force_close_app",
+        "manage_window",
         "play_song",
+        "media_control",
         "find_files",
         "open_path",
         "create_document",
@@ -356,3 +374,189 @@ async def test_hub_mounts_phase1_and_phase2_tools():
         "set_reminder",
     }
     assert expected.issubset(names)
+
+
+def test_list_open_apps_formats_windows_and_empty(monkeypatch):
+    monkeypatch.setattr("maya.skills.apps._enumerate_windows", lambda: [])
+    assert list_open_apps() == "No open application windows found."
+
+    windows = [
+        (101, 2001, "YouTube - Zen Browser", "zen.exe"),
+        (102, 2002, "Calculator", "ApplicationFrameHost.exe"),
+    ]
+    monkeypatch.setattr("maya.skills.apps._enumerate_windows", lambda: windows)
+    res = list_open_apps()
+    assert "YouTube - Zen Browser (zen.exe)" in res
+    assert "Calculator (ApplicationFrameHost.exe)" in res
+
+
+def test_close_app_matches_title_process_alias_and_uwp(monkeypatch):
+    windows = [
+        (101, 2001, "YouTube - Zen Browser", "zen.exe"),
+        (102, 2002, "Calculator", "ApplicationFrameHost.exe"),
+        (103, 2003, "README.md - Visual Studio Code", "Code.exe"),
+        (104, 4, "Program Manager", "explorer.exe"),
+        (105, os.getpid(), "Maya Console", "python.exe"),
+    ]
+    monkeypatch.setattr("maya.skills.apps._enumerate_windows", lambda: windows)
+    windll = MagicMock()
+    monkeypatch.setattr(ctypes, "windll", windll, raising=False)
+
+    res_zen = close_app("zen")
+    assert "1 window" in res_zen
+    windll.user32.PostMessageW.assert_called_with(101, 0x0010, 0, 0)
+
+    windll.user32.PostMessageW.reset_mock()
+    res_calc = close_app("calc")
+    assert "1 window" in res_calc
+    windll.user32.PostMessageW.assert_called_with(102, 0x0010, 0, 0)
+
+    windll.user32.PostMessageW.reset_mock()
+    res_code = close_app("vscode")
+    assert "1 window" in res_code
+    windll.user32.PostMessageW.assert_called_with(103, 0x0010, 0, 0)
+
+    # Refuses protected processes & Maya's own PID.
+    windll.user32.PostMessageW.reset_mock()
+    assert "Refused" in close_app("explorer")
+    assert "Refused" in close_app("Maya Console")
+    windll.user32.PostMessageW.assert_not_called()
+
+    assert "No open window found" in close_app("nonexistent")
+
+
+def test_force_close_app_terminates_and_protects_system_and_self_pids(monkeypatch):
+    monkeypatch.setattr("maya.skills.apps._enumerate_windows", lambda: [])
+    my_pid = os.getpid()
+    parent_pid = os.getppid()
+
+    zen_proc = MagicMock()
+    zen_proc.info = {"pid": 3001, "name": "zen.exe"}
+    explorer_proc = MagicMock()
+    explorer_proc.info = {"pid": 4001, "name": "explorer.exe"}
+    svchost_proc = MagicMock()
+    svchost_proc.info = {"pid": 4002, "name": "svchost.exe"}
+    self_proc = MagicMock()
+    self_proc.info = {"pid": my_pid, "name": "python.exe"}
+    parent_proc = MagicMock()
+    parent_proc.info = {"pid": parent_pid, "name": "uv.exe"}
+
+    monkeypatch.setattr(
+        "maya.skills.apps.psutil.process_iter",
+        lambda attrs: [zen_proc, explorer_proc, svchost_proc, self_proc, parent_proc],
+    )
+
+    res = force_close_app("zen")
+    assert "Force closed 1 process" in res
+    zen_proc.terminate.assert_called_once_with()
+
+    for protected in ("explorer.exe", "svchost.exe", *sorted(PROTECTED_PROCESSES)[:3]):
+        res_prot = force_close_app(protected)
+        assert "Refused" in res_prot or "No running process" in res_prot
+    explorer_proc.terminate.assert_not_called()
+    svchost_proc.terminate.assert_not_called()
+
+    # Matching Maya's own PID or parent PID by process name must never kill self/parent.
+    res_self = force_close_app("python.exe")
+    assert "Refused" in res_self
+    self_proc.terminate.assert_not_called()
+
+    res_parent = force_close_app("uv.exe")
+    assert "Refused" in res_parent
+    parent_proc.terminate.assert_not_called()
+
+
+def test_manage_window_actions(monkeypatch):
+    windows = [(555, 2001, "YouTube - Zen Browser", "zen.exe")]
+    monkeypatch.setattr("maya.skills.apps._enumerate_windows", lambda: windows)
+    windll = MagicMock()
+    windll.user32.IsIconic.return_value = 1
+    monkeypatch.setattr(ctypes, "windll", windll, raising=False)
+
+    assert "Minimized" in manage_window("zen", "minimize")
+    windll.user32.ShowWindow.assert_called_with(555, 6)
+
+    assert "Maximized" in manage_window("zen", "maximize")
+    windll.user32.ShowWindow.assert_called_with(555, 3)
+
+    assert "Restored" in manage_window("zen", "restore")
+    windll.user32.ShowWindow.assert_called_with(555, 9)
+
+    windll.user32.ShowWindow.reset_mock()
+    assert "Focused" in manage_window("zen", "focus")
+    windll.user32.ShowWindow.assert_called_with(555, 9)
+    windll.user32.SetForegroundWindow.assert_called_with(555)
+
+    assert "No open window found" in manage_window("missing", "focus")
+
+
+@pytest.mark.parametrize(
+    "action,vk",
+    [("play_pause", 0xB3), ("next", 0xB0), ("previous", 0xB1)],
+)
+def test_media_control_sends_virtual_media_keys(monkeypatch, action, vk):
+    windll = MagicMock()
+    monkeypatch.setattr(ctypes, "windll", windll, raising=False)
+
+    res = media_control(action)
+
+    assert action in res
+    assert windll.user32.keybd_event.call_args_list == [
+        ((vk, 0, 0, 0),),
+        ((vk, 0, 0x0002, 0),),
+    ]
+
+
+def test_adjust_volume_clamps_to_0_100(monkeypatch):
+    state = {"scalar": 0.85}
+    endpoint = MagicMock()
+    endpoint.GetMasterVolumeLevelScalar.side_effect = lambda: state["scalar"]
+    endpoint.SetMasterVolumeLevelScalar.side_effect = lambda val, _: state.__setitem__("scalar", val)
+
+    monkeypatch.setattr("maya.skills.system.comtypes.CoInitialize", lambda: None)
+    monkeypatch.setattr("maya.skills.system.comtypes.CoUninitialize", lambda: None)
+    monkeypatch.setattr(
+        "maya.skills.system.AudioUtilities.GetSpeakers",
+        lambda: SimpleNamespace(EndpointVolume=endpoint),
+    )
+
+    assert adjust_volume(30) == "Volume adjusted to 100%"
+    assert state["scalar"] == 1.0
+    assert adjust_volume(-120) == "Volume adjusted to 0%"
+    assert state["scalar"] == 0.0
+    assert adjust_volume(25) == "Volume adjusted to 25%"
+    assert state["scalar"] == 0.25
+
+
+def test_adjust_brightness_clamps_to_0_100(monkeypatch):
+    state = {"level": 90}
+    monkeypatch.setattr("maya.skills.system.sbc.get_brightness", lambda: [state["level"]])
+    monkeypatch.setattr(
+        "maya.skills.system.sbc.set_brightness",
+        lambda val: state.__setitem__("level", val),
+    )
+
+    assert adjust_brightness(25) == "Brightness adjusted to 100%"
+    assert state["level"] == 100
+    assert adjust_brightness(-150) == "Brightness adjusted to 0%"
+    assert state["level"] == 0
+    assert adjust_brightness(40) == "Brightness adjusted to 40%"
+    assert state["level"] == 40
+
+
+def test_system_stats_formats_cpu_ram_and_disk(monkeypatch):
+    gb = 1024**3
+    monkeypatch.setattr("maya.skills.system.psutil.cpu_percent", lambda interval=0.1: 23.4)
+    monkeypatch.setattr(
+        "maya.skills.system.psutil.virtual_memory",
+        lambda: SimpleNamespace(used=8 * gb, total=16 * gb, percent=50.0),
+    )
+    monkeypatch.setattr(
+        "maya.skills.system.psutil.disk_usage",
+        lambda path: SimpleNamespace(free=120 * gb, total=500 * gb),
+    )
+
+    res = system_stats()
+    assert "CPU: 23%" in res
+    assert "8.0/16.0 GB (50%)" in res
+    assert "120.0/500.0 GB free" in res
