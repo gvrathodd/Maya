@@ -1,6 +1,9 @@
 import asyncio
+import ctypes
+import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import docx
@@ -14,8 +17,18 @@ from maya.skills.files import (
     open_path,
     overwrite_document,
 )
-from maya.skills.notes import list_notes, save_note, set_reminder, set_timer
-from maya.skills.web import open_url, web_search
+from maya.skills.notes import (
+    cancel_alarm,
+    cancel_timer,
+    list_alarms,
+    list_notes,
+    list_timers,
+    save_note,
+    set_alarm,
+    set_reminder,
+    set_timer,
+)
+from maya.skills.web import _navigate_active_tab, open_url, play_youtube, web_search
 
 
 @pytest.fixture(autouse=True)
@@ -31,7 +44,6 @@ def test_find_files_searches_safe_folders_and_caps_at_15(monkeypatch, tmp_path):
     for i in range(20):
         target_folder = ("Desktop", "Documents", "Downloads")[i % 3]
         (tmp_path / target_folder / f"resume_{i:02d}.pdf").write_text("x", encoding="utf-8")
-    # Hidden/excluded and outside-scope files must not appear.
     (tmp_path / "Documents" / ".git").mkdir()
     (tmp_path / "Documents" / ".git" / "resume_git.txt").write_text("x", encoding="utf-8")
     (tmp_path / "SecretOutside").mkdir()
@@ -45,14 +57,45 @@ def test_find_files_searches_safe_folders_and_caps_at_15(monkeypatch, tmp_path):
     assert "Folder must be one of" in find_files("resume", folder="C:\\Windows")
 
 
-def test_open_path_opens_existing_and_handles_missing(monkeypatch, tmp_path):
+def test_open_path_opens_existing_with_optional_app_and_shorthands(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    shots = tmp_path / "Pictures" / "MayaScreenshots"
+    shots.mkdir(parents=True)
+
     target = tmp_path / "report.txt"
     target.write_text("hello", encoding="utf-8")
     started = []
+    popens = []
     monkeypatch.setattr(os, "startfile", started.append, raising=False)
+    monkeypatch.setattr(
+        "maya.skills.files.subprocess.Popen",
+        lambda args, **kw: popens.append(args) or MagicMock(),
+    )
+    monkeypatch.setattr(
+        "maya.skills.files.resolve_app_executable",
+        lambda app: "C:\\VSCode\\Code.exe" if app == "vscode" else None,
+    )
 
     assert open_path(str(target)) == f"Opened {target}"
     assert started == [str(target)]
+
+    # Shorthand folders
+    assert open_path("downloads") == f"Opened {dl}"
+    assert open_path("screenshots") == f"Opened {shots}"
+    assert started[-2:] == [str(dl), str(shots)]
+
+    # App-aware opening
+    res_app = open_path(str(target), app="vscode")
+    assert "vscode" in res_app
+    assert popens == [["C:\\VSCode\\Code.exe", str(target)]]
+
+    # Refuses silent fallback if requested app is missing
+    err_app = open_path(str(target), app="missing-editor")
+    assert "not found" in err_app.lower()
+    assert len(started) == 3
+
     assert "Path not found" in open_path(str(tmp_path / "missing.txt"))
 
 
@@ -83,7 +126,6 @@ def test_create_document_formats_and_refuses_overwrite(monkeypatch, tmp_path):
     assert txt_path.read_text(encoding="utf-8") == "Buy milk"
     assert str(txt_path) in res_txt
 
-    # Must refuse to silently overwrite existing file.
     refusal = create_document("Todo", "Overwrite attempt", format="txt", open_after=False)
     assert "already exists" in refusal.lower()
     assert txt_path.read_text(encoding="utf-8") == "Buy milk"
@@ -112,28 +154,180 @@ def test_delete_file_deletes_file_and_refuses_directory(tmp_path):
     assert sub.is_dir()
 
 
-def test_open_url_validates_scheme(monkeypatch):
+def test_open_url_validates_scheme_auto_prefixes_and_uses_browser(monkeypatch):
+    monkeypatch.delenv("DEFAULT_BROWSER", raising=False)
     opened = []
+    popens = []
     monkeypatch.setattr("maya.skills.web.webbrowser.open", opened.append)
+    monkeypatch.setattr(
+        "maya.skills.web.subprocess.Popen",
+        lambda args, **kw: popens.append(args) or MagicMock(),
+    )
+    monkeypatch.setattr(
+        "maya.skills.web.resolve_app_executable",
+        lambda b: "C:\\Zen\\zen.exe" if b.lower() == "zen" else None,
+    )
 
     assert open_url("https://example.com/docs") == "Opened https://example.com/docs"
-    assert open_url("http://127.0.0.1:8080") == "Opened http://127.0.0.1:8080"
-    assert opened == ["https://example.com/docs", "http://127.0.0.1:8080"]
+    assert open_url("netflix.com") == "Opened https://netflix.com"
+    assert opened == ["https://example.com/docs", "https://netflix.com"]
 
-    for bad in ("file:///C:/Windows/win.ini", "javascript:alert(1)", "example.com"):
-        msg = open_url(bad)
-        assert "only http:// and https://" in msg.lower()
+    # Explicit browser launches via Popen without shell=True
+    res_zen = open_url("netflix.com", browser="zen")
+    assert "zen" in res_zen.lower()
+    assert popens == [["C:\\Zen\\zen.exe", "https://netflix.com"]]
+
+    # Unknown browser must return an error without silent fallback
+    err = open_url("https://example.com", browser="nonexistent-browser")
+    assert "not installed" in err.lower() or "could not be found" in err.lower()
     assert len(opened) == 2
 
+    # DEFAULT_BROWSER env var applies when browser=None
+    monkeypatch.setenv("DEFAULT_BROWSER", "zen")
+    open_url("youtube.com")
+    assert popens[-1] == ["C:\\Zen\\zen.exe", "https://youtube.com"]
 
-def test_web_search_opens_google_query(monkeypatch):
+    for bad in ("file:///C:/Windows/win.ini", "javascript:alert(1)", "not a url"):
+        msg = open_url(bad)
+        assert "only http:// and https://" in msg.lower()
+
+
+def test_web_search_supports_site_and_browser(monkeypatch):
+    monkeypatch.delenv("DEFAULT_BROWSER", raising=False)
     opened = []
+    popens = []
     monkeypatch.setattr("maya.skills.web.webbrowser.open", opened.append)
+    monkeypatch.setattr(
+        "maya.skills.web.subprocess.Popen",
+        lambda args, **kw: popens.append(args) or MagicMock(),
+    )
+    monkeypatch.setattr(
+        "maya.skills.web.resolve_app_executable",
+        lambda b: "C:\\Zen\\zen.exe" if b.lower() == "zen" else None,
+    )
 
     res = web_search("fastmcp python")
-    assert "Searched the web for fastmcp python" == res
+    assert res == "Searched the web for fastmcp python"
     assert opened == ["https://www.google.com/search?q=fastmcp+python"]
+
+    res_yt = web_search("lofi beats", browser="zen", site="youtube")
+    assert "zen" in res_yt.lower()
+    assert popens == [
+        ["C:\\Zen\\zen.exe", "https://www.youtube.com/results?search_query=lofi+beats"]
+    ]
+
     assert "provide a search query" in web_search("   ").lower()
+
+
+def test_navigate_active_tab_restores_clipboard_and_sends_keys(monkeypatch):
+    clipboard = {"text": "keep-me"}
+    history = []
+    send_calls = []
+
+    monkeypatch.setattr("maya.skills.web.time.sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "maya.skills.web.manage_window",
+        lambda b, action: f"Focused 'YouTube' ({b}.exe)",
+    )
+    monkeypatch.setattr("maya.skills.web.get_clipboard", lambda: clipboard["text"])
+
+    def fake_set(val):
+        history.append(val)
+        clipboard["text"] = val
+        return "Copied text to clipboard."
+
+    monkeypatch.setattr("maya.skills.web.set_clipboard", fake_set)
+
+    windll = MagicMock()
+    windll.user32.SendInput.side_effect = lambda n, arr, sz: send_calls.append((n, sz)) or n
+    monkeypatch.setattr(ctypes, "windll", windll, raising=False)
+
+    res = _navigate_active_tab("https://netflix.com", "brave")
+
+    assert "brave" in res.lower()
+    assert history == ["https://netflix.com", "keep-me"]
+    assert clipboard["text"] == "keep-me"
+    # Three hotkey steps: Ctrl+L, Ctrl+V, Enter
+    assert len(send_calls) == 3
+    assert send_calls[0][0] == 4
+    assert send_calls[1][0] == 4
+    assert send_calls[2][0] == 2
+
+
+def test_navigate_active_tab_falls_back_when_browser_not_open(monkeypatch):
+    popens = []
+    monkeypatch.setattr(
+        "maya.skills.web.manage_window",
+        lambda b, action: f"No open window found matching '{b}'",
+    )
+    monkeypatch.setattr(
+        "maya.skills.web.resolve_app_executable",
+        lambda b: "C:\\Brave\\brave.exe" if b == "brave" else None,
+    )
+    monkeypatch.setattr(
+        "maya.skills.web.subprocess.Popen",
+        lambda args, **kw: popens.append(args) or MagicMock(),
+    )
+
+    res = _navigate_active_tab("https://netflix.com", "brave")
+    assert "brave" in res.lower()
+    assert popens == [["C:\\Brave\\brave.exe", "https://netflix.com"]]
+
+
+def test_play_youtube_extracts_videoid_and_handles_reuse_tab_and_fallback(monkeypatch):
+    navigated = []
+    opened = []
+    monkeypatch.setattr(
+        "maya.skills.web._navigate_active_tab",
+        lambda url, browser: navigated.append((url, browser)) or f"Navigated {browser} to {url}",
+    )
+    monkeypatch.setattr(
+        "maya.skills.web.open_url",
+        lambda url, browser=None, reuse_tab=False: opened.append((url, browser, reuse_tab))
+        or f"Opened {url}",
+    )
+
+    class FakeResp:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return self._body
+
+    monkeypatch.setattr(
+        "maya.skills.web.urllib.request.urlopen",
+        lambda req, timeout=5.0: FakeResp(b'<html>"videoId":"AbCdEfGh123"</html>'),
+    )
+
+    # Mock open_url directly via _launch_url so play_youtube uses _launch_url / open_url cleanly
+    monkeypatch.setattr(
+        "maya.skills.web._launch_url",
+        lambda url, browser, label, reuse_tab=False: (
+            navigated.append((url, browser, reuse_tab)) or f"{label} in {browser}"
+        ),
+    )
+    res = play_youtube("Pasoori", browser="brave", reuse_tab=True)
+    assert "youtube.com/watch?v=AbCdEfGh123" in res or "video" in res.lower()
+    assert navigated[-1] == ("https://www.youtube.com/watch?v=AbCdEfGh123", "brave", True)
+
+    # Network timeout falls back to search URL and reports fallback honestly
+    def fail_open(req, timeout=5.0):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr("maya.skills.web.urllib.request.urlopen", fail_open)
+    res_fb = play_youtube("Pasoori", browser="brave", reuse_tab=True)
+    assert "search" in res_fb.lower()
+    assert navigated[-1] == (
+        "https://www.youtube.com/results?search_query=Pasoori",
+        "brave",
+        True,
+    )
 
 
 def test_save_note_and_list_notes(monkeypatch, tmp_path):
@@ -150,53 +344,93 @@ def test_save_note_and_list_notes(monkeypatch, tmp_path):
     assert "Groceries" in listing and "Coffee" in listing
 
 
-async def test_set_timer_runs_async_and_notifies(monkeypatch):
+async def test_set_timer_list_cancel_and_toast(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     beeps = []
     printed = []
+    toasts = []
     real_sleep = asyncio.sleep
 
     async def fast_sleep(delay):
         await real_sleep(0)
 
     monkeypatch.setattr("maya.skills.notes.asyncio.sleep", fast_sleep)
+    monkeypatch.setattr("maya.skills.notes._beep", lambda: beeps.append(True))
     monkeypatch.setattr(
-        "maya.skills.notes._beep",
-        lambda: beeps.append(True),
+        "maya.skills.notes._show_toast",
+        lambda title, msg, kind="reminder": toasts.append((title, msg, kind)),
     )
     monkeypatch.setattr("builtins.print", lambda *a, **kw: printed.append(" ".join(map(str, a))))
 
     assert "greater than 0" in await set_timer(0, "Bad")
+
+    # Test cancel_timer while pending (use real_sleep mock that yields once before firing)
+    res_cancel = await set_timer(30, "Pasta")
+    assert "Pasta" in res_cancel
+    assert "Pasta" in list_timers()
+    assert "Cancelled timer" in cancel_timer("Pasta")
+    assert "No active timers" in list_timers()
+
     res = await set_timer(5, "Tea")
-    assert "Timer set for 5 seconds: Tea" == res
+    assert "Timer set for 5 seconds: Tea" in res
 
     await real_sleep(0)
     await real_sleep(0)
 
     assert len(beeps) == 1
     assert any("Tea" in line and "Timer" in line for line in printed)
+    assert ("Maya Timer", "Tea (5s) finished!", "reminder") in toasts
     assert len(notes_skill._ACTIVE_TASKS) == 0
 
 
-async def test_set_reminder_parses_time_and_notifies(monkeypatch):
-    beeps = []
-    printed = []
-    real_sleep = asyncio.sleep
+def test_persistent_alarms_and_reminders_via_schtasks_and_winrt_toast(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    schtasks_calls = []
 
-    async def fast_sleep(delay):
-        assert delay > 0
-        await real_sleep(0)
+    def fake_run(cmd, **kwargs):
+        schtasks_calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="SUCCESS", stderr="")
 
-    monkeypatch.setattr("maya.skills.notes.asyncio.sleep", fast_sleep)
-    monkeypatch.setattr("maya.skills.notes._beep", lambda: beeps.append(True))
-    monkeypatch.setattr("builtins.print", lambda *a, **kw: printed.append(" ".join(map(str, a))))
+    monkeypatch.setattr("maya.skills.notes.subprocess.run", fake_run)
+    monkeypatch.setattr("maya.skills.notes._short_date_format", lambda: "%m/%d/%Y")
 
-    assert "Could not parse time" in await set_reminder("not-a-time", "Stretch")
-    res = await set_reminder("6:30 PM", "Stretch")
-    assert "Reminder set for" in res and "Stretch" in res
+    res = set_alarm("11:15 PM", "Sleep")
+    assert "Windows Task Scheduler" in res
+    assert "Sleep" in res
 
-    await real_sleep(0)
-    await real_sleep(0)
+    schedules_path = tmp_path / "maya" / "schedules.json"
+    assert schedules_path.is_file()
+    data = json.loads(schedules_path.read_text(encoding="utf-8"))
+    assert len(data) == 1
+    assert data[0]["kind"] == "alarm"
+    assert data[0]["label"] == "Sleep"
 
-    assert len(beeps) == 1
-    assert any("Stretch" in line and "Reminder" in line for line in printed)
-    assert len(notes_skill._ACTIVE_TASKS) == 0
+    # Verify notify script includes WinRT ToastNotificationManager + alarm looping sound.
+    notify_script = (tmp_path / "maya" / "notify.ps1").read_text(encoding="utf-8")
+    assert "ToastNotificationManager" in notify_script
+    assert "Notification.Looping.Alarm" in notify_script
+    assert 'scenario="alarm"' in notify_script
+
+    # Verify schtasks /Create was invoked with /SC ONCE.
+    assert schtasks_calls[0][0] == "schtasks"
+    assert "/Create" in schtasks_calls[0]
+    assert "/SC" in schtasks_calls[0] and "ONCE" in schtasks_calls[0]
+
+    # list_alarms reflects persisted schedule
+    listing = list_alarms()
+    assert "Sleep" in listing
+    assert data[0]["id"] in listing
+
+    # set_reminder also persists and creates a scheduled task
+    rem_res = set_reminder("in 20 minutes", "Stretch")
+    assert "Windows Task Scheduler" in rem_res
+    assert "Stretch" in rem_res
+    assert len(json.loads(schedules_path.read_text(encoding="utf-8"))) == 2
+
+    # cancel_alarm deletes via schtasks /Delete and removes from schedules.json
+    cancel_res = cancel_alarm("Sleep")
+    assert "Cancelled" in cancel_res
+    assert any("/Delete" in c for c in schtasks_calls)
+    remaining = json.loads(schedules_path.read_text(encoding="utf-8"))
+    assert len(remaining) == 1
+    assert remaining[0]["label"] == "Stretch"

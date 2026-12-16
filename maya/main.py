@@ -1,34 +1,29 @@
 import argparse
 import asyncio
+import os
 import re
 import time
 
+import numpy as np
 from dotenv import load_dotenv
 from fastmcp import Client
 
-from maya.brain import ask
+from maya.brain import ask, trim_history
+from maya.fast_router import normalize_command, try_fast_route
 from maya.hub import hub
 from maya.skills.notes import cancel_all_tasks
-from maya.voice import Recorder, Speaker, Transcriber, WakeListener
+from maya.voice import (
+    Recorder,
+    Speaker,
+    Transcriber,
+    WakeListener,
+    encode_wav_base64,
+)
 
 load_dotenv()
 
-# Handled on the laptop: works offline and uses no API quota.
-FAST: dict[str, tuple[str, dict]] = {
-    "lock my laptop": ("lock_laptop", {}),
-    "battery status": ("battery_status", {}),
-    "pause": ("media_control", {"action": "play_pause"}),
-    "pause music": ("media_control", {"action": "play_pause"}),
-    "play pause": ("media_control", {"action": "play_pause"}),
-    "resume music": ("media_control", {"action": "play_pause"}),
-    "next track": ("media_control", {"action": "next"}),
-    "next song": ("media_control", {"action": "next"}),
-    "previous track": ("media_control", {"action": "previous"}),
-    "system stats": ("system_stats", {}),
-    "what is open": ("list_open_apps", {}),
-}
-WAKE_RE = re.compile(
-    r"^\s*(?:hey[\s,!.:;-]+maya(?:[\s,!.:;-]+|$)|maya(?:[\s,!.:;-]+|$)|hey[\s,!.:;-]+)",
+_MEDIA_AUDIO_RE = re.compile(
+    r"\b(play|song|music|spotify|youtube|playlist|track|singer|album)\b",
     re.IGNORECASE,
 )
 
@@ -56,7 +51,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def parse_command(text: str) -> str:
     """Strip leading wake phrase/punctuation and normalize command text."""
-    return WAKE_RE.sub("", text.strip()).strip(" ,.!?:;").lower()
+    return normalize_command(text)
+
+
+def should_attach_audio(text: str, mode: str | None = None) -> bool:
+    """Decide whether to attach WAV audio to Gemini based on GEMINI_AUDIO_MODE."""
+    chosen = (
+        mode if mode is not None else os.getenv("GEMINI_AUDIO_MODE", "media")
+    ).strip().lower() or "media"
+    if chosen == "off":
+        return False
+    if chosen == "always":
+        return True
+    return bool(_MEDIA_AUDIO_RE.search(text))
 
 
 async def confirm(name, args) -> bool:
@@ -74,25 +81,32 @@ def _make_voice_confirm(speaker):
     return _voice_confirm
 
 
-async def process_turn(text: str, history: list[dict], mcp: Client, confirm_fn=confirm) -> str:
-    """Handle one user command via FAST path or LLM brain, preserving context."""
-    command = parse_command(text)
+async def process_turn(
+    text: str,
+    history: list[dict],
+    mcp: Client,
+    confirm_fn=confirm,
+    audio: np.ndarray | None = None,
+) -> str:
+    """Handle one user command via offline router or LLM brain, preserving context."""
     mark = len(history)
     try:
-        if command in FAST:
-            tool_name, tool_args = FAST[command]
-            result = await mcp.call_tool(tool_name, tool_args)
-            reply = str(result.data) if result.data is not None else ""
+        handled, fast_reply = await try_fast_route(text, mcp)
+        if handled:
+            reply = fast_reply or ""
             history.append({"role": "user", "content": text})
             history.append({"role": "assistant", "content": reply})
         else:
-            reply = await ask(text, history, mcp, confirm_fn)
+            audio_b64 = (
+                encode_wav_base64(audio)
+                if (audio is not None and should_attach_audio(text))
+                else None
+            )
+            reply = await ask(text, history, mcp, confirm_fn, audio_wav_b64=audio_b64)
     except Exception as exc:
         del history[mark:]  # drop the half-finished turn
         reply = f"That failed: {exc}"
-    users = [i for i, m in enumerate(history) if m["role"] == "user"]
-    if len(users) > 6:
-        del history[: users[-6]]  # keep the last six exchanges
+    trim_history(history)
     return reply
 
 
@@ -151,10 +165,16 @@ async def _run_ptt_loop(history: list[dict], mcp: Client, no_tts: bool) -> None:
         if not command:
             continue
 
-        reply = await process_turn(text, history, mcp, voice_confirm)
+        reply = await process_turn(text, history, mcp, voice_confirm, audio=audio)
         print("Maya:", reply)
         if speaker is not None and reply:
             await asyncio.to_thread(speaker.speak, reply)
+
+
+def _listen_once(listener: WakeListener, in_followup: bool) -> tuple[str | None, np.ndarray | None]:
+    if hasattr(listener, "listen_for_command_with_audio"):
+        return listener.listen_for_command_with_audio(in_followup=in_followup)
+    return listener.listen_for_command(in_followup=in_followup), None
 
 
 async def _run_hands_free_loop(history: list[dict], mcp: Client, no_tts: bool) -> None:
@@ -169,9 +189,7 @@ async def _run_hands_free_loop(history: list[dict], mcp: Client, no_tts: bool) -
             last_reply_at is not None
             and (time.monotonic() - last_reply_at) <= listener.followup_window_sec
         )
-        text = await asyncio.to_thread(
-            listener.listen_for_command, in_followup=in_followup
-        )
+        text, audio = await asyncio.to_thread(_listen_once, listener, in_followup)
         if not text:
             last_reply_at = None
             continue
@@ -183,7 +201,7 @@ async def _run_hands_free_loop(history: list[dict], mcp: Client, no_tts: bool) -
         if not command:
             continue
 
-        reply = await process_turn(text, history, mcp, voice_confirm)
+        reply = await process_turn(text, history, mcp, voice_confirm, audio=audio)
         print("Maya:", reply)
         if speaker is not None and reply:
             await asyncio.to_thread(speaker.speak, reply)

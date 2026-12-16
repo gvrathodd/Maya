@@ -1,27 +1,242 @@
+import ctypes
+import ctypes.wintypes
+import os
+import re
+import subprocess
+import time
+import urllib.request
 import webbrowser
 from urllib.parse import quote_plus, urlparse
 
 from fastmcp import FastMCP
 
+from maya.skills.apps import manage_window, resolve_app_executable
+from maya.skills.system import get_clipboard, set_clipboard
+
 mcp = FastMCP("web")
 
+SITE_SEARCH_URLS = {
+    "youtube": "https://www.youtube.com/results?search_query={q}",
+    "github": "https://github.com/search?q={q}",
+    "reddit": "https://www.reddit.com/search/?q={q}",
+    "wikipedia": "https://en.wikipedia.org/w/index.php?search={q}",
+    "amazon": "https://www.amazon.in/s?k={q}",
+    "google": "https://www.google.com/search?q={q}",
+}
 
-@mcp.tool
-def open_url(url: str) -> str:
-    """Open an http:// or https:// URL in the default browser."""
-    cleaned = url.strip()
-    parsed = urlparse(cleaned)
+_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_VIDEO_ID_RE = re.compile(r'"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"')
+
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_KEYUP = 0x0002
+_VK_CONTROL = 0x11
+_VK_RETURN = 0x0D
+_VK_L = 0x4C
+_VK_V = 0x56
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.wintypes.WORD),
+        ("wScan", ctypes.wintypes.WORD),
+        ("dwFlags", ctypes.wintypes.DWORD),
+        ("time", ctypes.wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.wintypes.LONG),
+        ("dy", ctypes.wintypes.LONG),
+        ("mouseData", ctypes.wintypes.DWORD),
+        ("dwFlags", ctypes.wintypes.DWORD),
+        ("time", ctypes.wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", ctypes.wintypes.DWORD),
+        ("wParamL", ctypes.wintypes.WORD),
+        ("wParamH", ctypes.wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("ki", _KEYBDINPUT),
+        ("mi", _MOUSEINPUT),
+        ("hi", _HARDWAREINPUT),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.wintypes.DWORD),
+        ("iu", _INPUT_UNION),
+    ]
+
+
+def _send_keys(*events: tuple[int, int]) -> None:
+    arr = (_INPUT * len(events))()
+    for idx, (vk, flags) in enumerate(events):
+        arr[idx].type = _INPUT_KEYBOARD
+        arr[idx].iu.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)
+    ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
+
+
+def _send_hotkey(modifier_vk: int, key_vk: int) -> None:
+    _send_keys(
+        (modifier_vk, 0),
+        (key_vk, 0),
+        (key_vk, _KEYEVENTF_KEYUP),
+        (modifier_vk, _KEYEVENTF_KEYUP),
+    )
+
+
+def _navigate_active_tab(url: str, browser: str) -> str:
+    """Focus an open browser window and navigate its active tab via Ctrl+L / Ctrl+V / Enter."""
+    focus_res = manage_window(browser, "focus")
+    if focus_res.startswith("No open window found"):
+        exe = resolve_app_executable(browser)
+        if not exe:
+            return f"Browser '{browser}' is not installed or could not be found."
+        subprocess.Popen([exe, url])
+        return f"Opened {url} in {browser}"
+
+    time.sleep(0.15)
+    prev_clipboard: str | None = None
+    try:
+        prev_clipboard = get_clipboard()
+    except Exception:
+        prev_clipboard = None
+
+    try:
+        set_clipboard(url)
+        _send_hotkey(_VK_CONTROL, _VK_L)
+        time.sleep(0.05)
+        _send_hotkey(_VK_CONTROL, _VK_V)
+        time.sleep(0.05)
+        _send_keys((_VK_RETURN, 0), (_VK_RETURN, _KEYEVENTF_KEYUP))
+        time.sleep(0.1)
+    finally:
+        if prev_clipboard is not None:
+            try:
+                set_clipboard(prev_clipboard)
+            except Exception:
+                pass
+    return f"Navigated active {browser} tab to {url}"
+
+
+def _normalize_http_url(url: str) -> str | None:
+    raw = url.strip()
+    if not raw or " " in raw:
+        return None
+    if "://" not in raw and not raw.startswith(("mailto:", "javascript:", "data:", "file:")):
+        if "." in raw:
+            raw = f"https://{raw}"
+    parsed = urlparse(raw)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-        return "Refused: only http:// and https:// URLs are allowed."
-    webbrowser.open(cleaned)
-    return f"Opened {cleaned}"
+        return None
+    return raw
+
+
+def _launch_url(
+    url: str, browser: str | None, success_label: str, reuse_tab: bool = False
+) -> str:
+    chosen = (browser or os.getenv("DEFAULT_BROWSER", "")).strip()
+    if reuse_tab and chosen:
+        return _navigate_active_tab(url, chosen)
+    if chosen:
+        exe = resolve_app_executable(chosen)
+        if not exe:
+            return f"Browser '{chosen}' is not installed or could not be found."
+        subprocess.Popen([exe, url])
+        return f"{success_label} in {chosen}"
+    webbrowser.open(url)
+    return success_label
 
 
 @mcp.tool
-def web_search(query: str) -> str:
-    """Search the web for a query in the default browser."""
+def open_url(
+    url: str, browser: str | None = None, reuse_tab: bool = False
+) -> str:
+    """Open an http:// or https:// URL, optionally in a specific browser or active tab."""
+    normalized = _normalize_http_url(url)
+    if normalized is None:
+        return "Refused: only http:// and https:// URLs are allowed."
+    return _launch_url(normalized, browser, f"Opened {normalized}", reuse_tab=reuse_tab)
+
+
+@mcp.tool
+def web_search(
+    query: str,
+    browser: str | None = None,
+    site: str | None = None,
+    reuse_tab: bool = False,
+) -> str:
+    """Search the web (or a specific site like 'youtube') in the chosen or active tab."""
     cleaned = query.strip()
     if not cleaned:
         return "Please provide a search query."
-    webbrowser.open(f"https://www.google.com/search?q={quote_plus(cleaned)}")
-    return f"Searched the web for {cleaned}"
+
+    encoded = quote_plus(cleaned)
+    if site and site.strip():
+        site_key = site.strip().lower().removeprefix("www.").removesuffix(".com")
+        if site_key in SITE_SEARCH_URLS:
+            url = SITE_SEARCH_URLS[site_key].format(q=encoded)
+        else:
+            url = f"https://www.google.com/search?q={quote_plus(f'site:{site.strip()} {cleaned}')}"
+        label = f"Searched {site.strip()} for {cleaned}"
+    else:
+        url = f"https://www.google.com/search?q={encoded}"
+        label = f"Searched the web for {cleaned}"
+
+    return _launch_url(url, browser, label, reuse_tab=reuse_tab)
+
+
+@mcp.tool
+def play_youtube(
+    query: str,
+    browser: str | None = None,
+    reuse_tab: bool = False,
+) -> str:
+    """Look up the top YouTube video for query and open its watch URL directly to play."""
+    cleaned = query.strip()
+    if not cleaned:
+        return "Please provide a video or song name."
+
+    search_url = f"https://www.youtube.com/results?search_query={quote_plus(cleaned)}"
+    video_id: str | None = None
+    try:
+        req = urllib.request.Request(search_url, headers={"User-Agent": _USER_AGENT})
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        match = _VIDEO_ID_RE.search(html)
+        if match:
+            video_id = match.group(1)
+    except Exception:
+        video_id = None
+
+    if video_id:
+        watch_url = f"https://www.youtube.com/watch?v={video_id}"
+        res = _launch_url(
+            watch_url,
+            browser,
+            f"Playing YouTube video for {cleaned} ({watch_url})",
+            reuse_tab=reuse_tab,
+        )
+        return res if "video" in res.lower() or "not installed" in res.lower() else f"Playing YouTube video: {res}"
+
+    res = _launch_url(
+        search_url,
+        browser,
+        f"Direct video lookup failed; opened YouTube search results for {cleaned}",
+        reuse_tab=reuse_tab,
+    )
+    return res if "search" in res.lower() or "not installed" in res.lower() else f"Fell back to YouTube search: {res}"

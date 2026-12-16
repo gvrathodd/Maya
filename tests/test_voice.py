@@ -1,4 +1,7 @@
 import asyncio
+import base64
+import io
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -7,8 +10,9 @@ import numpy as np
 import pytest
 from openai.types.chat import ChatCompletion
 
-from maya.main import main, parse_args
-from maya.voice.recorder import Recorder
+from maya.hub import hub
+from maya.main import main, parse_args, process_turn, should_attach_audio
+from maya.voice.recorder import Recorder, encode_wav_base64
 from maya.voice.stt import Transcriber
 from maya.voice.tts import Speaker, clean_for_speech
 
@@ -101,7 +105,44 @@ def test_transcriber_loads_once_and_transcribes_array(monkeypatch):
     assert isinstance(transcribe_calls[0][0], np.ndarray)
     assert transcribe_calls[0][1]["vad_filter"] is True
     assert transcribe_calls[0][1]["condition_on_previous_text"] is False
+    assert "language" not in transcribe_calls[0][1]
+    assert "Indian English" in transcribe_calls[0][1]["initial_prompt"]
     assert stt.transcribe(np.array([], dtype=np.float32)) == ""
+
+
+def test_transcriber_defaults_and_language_prompt_env_overrides(monkeypatch):
+    monkeypatch.delenv("WHISPER_MODEL", raising=False)
+    monkeypatch.delenv("WHISPER_LANGUAGE", raising=False)
+    monkeypatch.delenv("WHISPER_INITIAL_PROMPT", raising=False)
+
+    default_stt = Transcriber()
+    assert default_stt.model_name == "small.en"
+    assert default_stt.language == "en"
+    assert "Indian English" in default_stt.initial_prompt
+
+    monkeypatch.setenv("WHISPER_MODEL", "small")
+    monkeypatch.setenv("WHISPER_LANGUAGE", "en")
+    monkeypatch.setenv("WHISPER_INITIAL_PROMPT", "Custom Hindi prompt: Pasoori")
+    transcribe_calls = []
+
+    class FakeModel:
+        def __init__(self, *a, **kw):
+            pass
+
+        def transcribe(self, audio, **kwargs):
+            transcribe_calls.append(kwargs)
+            return [SimpleNamespace(text="Pasoori")], None
+
+    monkeypatch.setattr("maya.voice.stt.WhisperModel", FakeModel)
+    multilingual_stt = Transcriber()
+    assert multilingual_stt.transcribe(np.ones(8000, dtype=np.float32)) == "Pasoori"
+    assert transcribe_calls[0]["language"] == "en"
+    assert transcribe_calls[0]["initial_prompt"] == "Custom Hindi prompt: Pasoori"
+
+    monkeypatch.setenv("WHISPER_LANGUAGE", "auto")
+    auto_stt = Transcriber()
+    auto_stt.transcribe(np.ones(8000, dtype=np.float32))
+    assert "language" not in transcribe_calls[1] or transcribe_calls[1]["language"] is None
 
 
 def test_clean_for_speech_strips_markdown_and_urls():
@@ -512,3 +553,74 @@ async def test_hands_free_voice_mode_speaks_confirm_prompt_for_destructive_tool(
         i for i, e in enumerate(events) if e[0] == "input" and "[y/N]" in e[1]
     )
     assert speak_confirm_idx < input_idx
+
+
+def test_encode_wav_base64_valid_16khz_mono_pcm16():
+    samples = np.array([0.0, 0.5, -0.5, 2.0, -2.0], dtype=np.float32)
+    b64 = encode_wav_base64(samples, sample_rate=16000)
+    raw = base64.b64decode(b64.encode("ascii"))
+    with wave.open(io.BytesIO(raw), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 16000
+        assert wf.getnframes() == 5
+        pcm = np.frombuffer(wf.readframes(5), dtype=np.int16)
+    assert pcm[0] == 0
+    assert pcm[3] == 32767
+    assert pcm[4] == -32767
+
+
+def test_should_attach_audio_modes(monkeypatch):
+    monkeypatch.delenv("GEMINI_AUDIO_MODE", raising=False)
+    assert should_attach_audio("play raat bhar on spotify") is True
+    assert should_attach_audio("write an essay on AI") is False
+
+    monkeypatch.setenv("GEMINI_AUDIO_MODE", "off")
+    assert should_attach_audio("play raat bhar on spotify") is False
+
+    monkeypatch.setenv("GEMINI_AUDIO_MODE", "always")
+    assert should_attach_audio("write an essay on AI") is True
+
+
+async def test_process_turn_selective_audio_and_fast_routing(monkeypatch):
+    monkeypatch.setenv("GEMINI_AUDIO_MODE", "media")
+    ask_calls = []
+
+    async def fake_ask(text, history, mcp, confirm_fn, client=None, audio_wav_b64=None):
+        ask_calls.append((text, audio_wav_b64))
+        history.append({"role": "user", "content": text})
+        history.append({"role": "assistant", "content": "ok"})
+        return "ok"
+
+    monkeypatch.setattr("maya.main.ask", fake_ask)
+
+    clip = np.ones(4800, dtype=np.float32)
+    history = []
+
+    class FakeMCP:
+        def __init__(self):
+            self.calls = []
+
+        async def call_tool(self, name, args):
+            self.calls.append((name, args))
+            return SimpleNamespace(data=f"Opened {args['name']}", content=[])
+
+    mcp = FakeMCP()
+    # Fast-routed command skips ask() and records history
+    r_fast = await process_turn("open zen", history, mcp, lambda *a: False, audio=clip)
+    assert r_fast == "Opened zen"
+    assert mcp.calls == [("open_app", {"name": "zen"})]
+    assert ask_calls == []
+    assert history == [
+        {"role": "user", "content": "open zen"},
+        {"role": "assistant", "content": "Opened zen"},
+    ]
+
+    # Non-media Gemini call omits audio in media mode
+    await process_turn("write an essay on AI", history, mcp, lambda *a: False, audio=clip)
+    assert ask_calls[-1] == ("write an essay on AI", None)
+
+    # Media Gemini call attaches encoded WAV base64
+    await process_turn("play aradh bhar on spotify", history, mcp, lambda *a: False, audio=clip)
+    assert ask_calls[-1][0] == "play aradh bhar on spotify"
+    assert isinstance(ask_calls[-1][1], str) and len(ask_calls[-1][1]) > 20

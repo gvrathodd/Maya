@@ -1,10 +1,13 @@
 import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Literal
 
 import docx
 from fastmcp import FastMCP
+
+from maya.skills.apps import resolve_app_executable
 
 mcp = FastMCP("files")
 
@@ -87,12 +90,32 @@ def find_files(query: str, folder: str = "home") -> str:
     return "\n".join(matches) if matches else "No matching files found"
 
 
+def _resolve_shorthand(path: str) -> Path:
+    key = path.strip().lower()
+    home = Path.home()
+    shorthands = {
+        "desktop": home / "Desktop",
+        "documents": home / "Documents",
+        "docs": home / "Documents" / "MayaDocs",
+        "downloads": home / "Downloads",
+        "pictures": home / "Pictures",
+        "screenshots": home / "Pictures" / "MayaScreenshots",
+    }
+    return shorthands[key] if key in shorthands else Path(path).expanduser()
+
+
 @mcp.tool
-def open_path(path: str) -> str:
-    """Open an existing local file or folder."""
-    target = Path(path).expanduser()
+def open_path(path: str, app: str | None = None) -> str:
+    """Open an existing file or folder shorthand, optionally with a specific app."""
+    target = _resolve_shorthand(path)
     if not target.exists():
         return f"Path not found: {target}"
+    if app and app.strip():
+        exe = resolve_app_executable(app.strip())
+        if not exe:
+            return f"Application '{app}' was not found; could not open {target}."
+        subprocess.Popen([exe, str(target)])
+        return f"Opened {target} with {app.strip()}"
     os.startfile(str(target))
     return f"Opened {target}"
 

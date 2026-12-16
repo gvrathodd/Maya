@@ -14,20 +14,29 @@ from maya.skills.apps import (
     PROTECTED_PROCESSES,
     close_app,
     force_close_app,
+    get_active_window,
     list_open_apps,
     manage_window,
     open_app,
+    resolve_app_executable,
 )
-from maya.skills.media import media_control, play_song
+from maya.skills.media import (
+    list_spotify_playlists,
+    media_control,
+    play_song,
+    play_spotify_playlist,
+)
 from maya.skills.system import (
     adjust_brightness,
     adjust_volume,
     battery_status,
     get_brightness,
+    get_clipboard,
     get_volume,
     lock_laptop,
     mute_volume,
     set_brightness,
+    set_clipboard,
     set_volume,
     system_stats,
     take_screenshot,
@@ -62,6 +71,9 @@ def _mock_start_apps(monkeypatch, payload=SAMPLE_START_APPS):
         return SimpleNamespace(stdout=json.dumps(payload), returncode=0)
 
     monkeypatch.setattr("maya.skills.apps.subprocess.run", fake_run)
+    monkeypatch.setattr("maya.skills.apps._discover_registry_app_paths", lambda: [])
+    monkeypatch.setattr("maya.skills.apps._discover_start_menu_browsers", lambda: [])
+    monkeypatch.setattr("maya.skills.apps._discover_lnk_shortcuts", lambda: [])
     return calls
 
 
@@ -354,13 +366,18 @@ async def test_hub_mounts_phase1_and_phase2_tools():
         "adjust_brightness",
         "take_screenshot",
         "system_stats",
+        "get_clipboard",
+        "set_clipboard",
         "open_app",
         "list_open_apps",
+        "get_active_window",
         "close_app",
         "force_close_app",
         "manage_window",
         "play_song",
         "media_control",
+        "list_spotify_playlists",
+        "play_spotify_playlist",
         "find_files",
         "open_path",
         "create_document",
@@ -368,10 +385,16 @@ async def test_hub_mounts_phase1_and_phase2_tools():
         "delete_file",
         "open_url",
         "web_search",
+        "play_youtube",
         "save_note",
         "list_notes",
         "set_timer",
+        "list_timers",
+        "cancel_timer",
         "set_reminder",
+        "set_alarm",
+        "list_alarms",
+        "cancel_alarm",
     }
     assert expected.issubset(names)
 
@@ -491,20 +514,99 @@ def test_manage_window_actions(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "action,vk",
-    [("play_pause", 0xB3), ("next", 0xB0), ("previous", 0xB1)],
+    "action,vk,expected_msg",
+    [
+        ("play_pause", 0xB3, "Toggled playback."),
+        ("next", 0xB0, "Skipped to next track."),
+        ("previous", 0xB1, "Went back to previous track."),
+    ],
 )
-def test_media_control_sends_virtual_media_keys(monkeypatch, action, vk):
+def test_media_control_sends_virtual_media_keys(monkeypatch, action, vk, expected_msg):
     windll = MagicMock()
     monkeypatch.setattr(ctypes, "windll", windll, raising=False)
 
     res = media_control(action)
 
-    assert action in res
+    assert res == expected_msg
     assert windll.user32.keybd_event.call_args_list == [
         ((vk, 0, 0, 0),),
         ((vk, 0, 0x0002, 0),),
     ]
+
+
+def test_spotify_playlists_list_and_play_and_scopes(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("SPOTIFY_PREMIUM", "no")
+    monkeypatch.delenv("SPOTIPY_CLIENT_ID", raising=False)
+    started = []
+    monkeypatch.setattr(os, "startfile", started.append, raising=False)
+
+    assert "SPOTIFY_PREMIUM=yes" in list_spotify_playlists()
+    assert "Spotify Premium" in play_spotify_playlist("Road Trip")
+    assert started == ["spotify:search:Road%20Trip"]
+
+    monkeypatch.setenv("SPOTIFY_PREMIUM", "yes")
+    oauth_scopes = []
+
+    def fake_oauth(**kwargs):
+        oauth_scopes.append(kwargs["scope"])
+        return "fake-auth"
+
+    sp_mock = MagicMock()
+    sp_mock.devices.return_value = {"devices": [{"id": "pc-1", "type": "Computer"}]}
+    sp_mock.current_user_playlists.return_value = {
+        "items": [
+            {"name": "Bollywood Chill", "uri": "spotify:playlist:1"},
+            {"name": "Coding Focus", "uri": "spotify:playlist:2"},
+        ]
+    }
+    sp_mock.current_user_saved_tracks.return_value = {
+        "items": [{"track": {"uri": "spotify:track:t1"}}, {"track": {"uri": "spotify:track:t2"}}]
+    }
+
+    monkeypatch.setattr("maya.skills.media.SpotifyOAuth", fake_oauth)
+    monkeypatch.setattr("maya.skills.media.spotipy.Spotify", lambda auth_manager: sp_mock)
+
+    listing = list_spotify_playlists()
+    assert "Bollywood Chill" in listing and "Coding Focus" in listing
+    for req_scope in (
+        "user-read-playback-state",
+        "user-modify-playback-state",
+        "playlist-read-private",
+        "playlist-read-collaborative",
+        "user-library-read",
+    ):
+        assert req_scope in oauth_scopes[0]
+
+    # Fuzzy named match
+    res_named = play_spotify_playlist("bollywood")
+    assert "Bollywood Chill" in res_named
+    sp_mock.start_playback.assert_called_with(
+        device_id="pc-1", context_uri="spotify:playlist:1"
+    )
+
+    # Generic "any" picks a user playlist
+    sp_mock.start_playback.reset_mock()
+    res_any = play_spotify_playlist("any")
+    assert "Playing playlist" in res_any
+    assert sp_mock.start_playback.call_args.kwargs["device_id"] == "pc-1"
+    assert sp_mock.start_playback.call_args.kwargs["context_uri"] in (
+        "spotify:playlist:1",
+        "spotify:playlist:2",
+    )
+
+    # Liked songs
+    sp_mock.start_playback.reset_mock()
+    res_liked = play_spotify_playlist("liked songs")
+    assert "Liked Songs" in res_liked
+    sp_mock.start_playback.assert_called_with(
+        device_id="pc-1", uris=["spotify:track:t1", "spotify:track:t2"]
+    )
+
+    # Unknown playlist lists available ones
+    res_missing = play_spotify_playlist("Metal Workout")
+    assert "not found" in res_missing.lower()
+    assert "Bollywood Chill" in res_missing
 
 
 def test_adjust_volume_clamps_to_0_100(monkeypatch):
@@ -560,3 +662,130 @@ def test_system_stats_formats_cpu_ram_and_disk(monkeypatch):
     assert "CPU: 23%" in res
     assert "8.0/16.0 GB (50%)" in res
     assert "120.0/500.0 GB free" in res
+
+
+def test_open_app_penalizes_private_and_modifier_variants(monkeypatch):
+    payload = [
+        {"Name": "Zen Private Browsing", "AppID": "Zen.Private"},
+        {"Name": "Zen Browser Troubleshoot", "AppID": "Zen.Troubleshoot"},
+        {"Name": "Zen", "AppID": "Zen.Main"},
+        {"Name": "Visual Studio Code", "AppID": "Microsoft.VisualStudioCode"},
+        {"Name": "Visual Studio Code Uninstall", "AppID": "VSCode.Uninstall"},
+    ]
+    _mock_start_apps(monkeypatch, payload=payload)
+    started = []
+    monkeypatch.setattr(os, "startfile", started.append, raising=False)
+
+    assert open_app("zen") == "Opened Zen"
+    assert started[-1] == "shell:AppsFolder\\Zen.Main"
+
+    # Explicit modifier selects the modifier variant.
+    assert open_app("Zen private browsing") == "Opened Zen Private Browsing"
+    assert started[-1] == "shell:AppsFolder\\Zen.Private"
+
+
+def test_unified_app_discovery_resolves_executables_across_sources(monkeypatch, tmp_path):
+    zen_exe = tmp_path / "Zen Browser" / "zen.exe"
+    zen_exe.parent.mkdir(parents=True)
+    zen_exe.write_text("", encoding="utf-8")
+
+    code_exe = tmp_path / "VSCode" / "Code.exe"
+    code_exe.parent.mkdir(parents=True)
+    code_exe.write_text("", encoding="utf-8")
+
+    vlc_exe = tmp_path / "VLC" / "vlc.exe"
+    vlc_exe.parent.mkdir(parents=True)
+    vlc_exe.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr("maya.skills.apps._discover_start_apps", lambda: [])
+    monkeypatch.setattr(
+        "maya.skills.apps._discover_registry_app_paths",
+        lambda: [("code", str(code_exe)), ("code.exe", str(code_exe))],
+    )
+    monkeypatch.setattr(
+        "maya.skills.apps._discover_start_menu_browsers",
+        lambda: [("Zen Browser", str(zen_exe)), ("zen", str(zen_exe))],
+    )
+    monkeypatch.setattr(
+        "maya.skills.apps._discover_lnk_shortcuts",
+        lambda: [("VLC media player", str(vlc_exe))],
+    )
+
+    assert resolve_app_executable("zen") == str(zen_exe)
+    assert resolve_app_executable("vscode") == str(code_exe)
+    assert resolve_app_executable("vlc") == str(vlc_exe)
+    assert resolve_app_executable("nonexistent-browser-xyz") is None
+
+    # open_app launches executable directly when no StartApps AppID exists.
+    popens = []
+    monkeypatch.setattr(
+        "maya.skills.apps.subprocess.Popen",
+        lambda args, **kw: popens.append(args) or MagicMock(),
+    )
+    res = open_app("vlc")
+    assert "Opened" in res
+    assert popens == [[str(vlc_exe)]]
+
+
+def test_get_active_window_and_this_targeting_and_modifier_close(monkeypatch):
+    windll = MagicMock()
+    windll.user32.GetForegroundWindow.return_value = 777
+    windll.user32.GetWindowTextLengthW.return_value = len("Zen Private Browsing")
+
+    def fake_get_text(hwnd, buf, size):
+        buf.value = "Zen Private Browsing" if hwnd == 777 else ""
+        return len(buf.value)
+
+    def fake_get_pid(hwnd, pid_ref):
+        # Write 4321 into ctypes DWORD byref.
+        ctypes.cast(pid_ref, ctypes.POINTER(ctypes.c_ulong))[0] = 4321
+        return 1
+
+    windll.user32.GetWindowTextW.side_effect = fake_get_text
+    windll.user32.GetWindowThreadProcessId.side_effect = fake_get_pid
+    monkeypatch.setattr(ctypes, "windll", windll, raising=False)
+    monkeypatch.setattr(
+        "maya.skills.apps.psutil.Process",
+        lambda pid: SimpleNamespace(name=lambda: "zen.exe"),
+    )
+
+    assert get_active_window() == "Zen Private Browsing (zen.exe)"
+
+    # Modifier-aware close_app: "close Zen private browsing" closes ONLY the private window.
+    windows = [
+        (101, 2001, "YouTube - Zen Browser", "zen.exe"),
+        (777, 4321, "Zen Private Browsing", "zen.exe"),
+    ]
+    monkeypatch.setattr("maya.skills.apps._enumerate_windows", lambda: windows)
+
+    windll.user32.PostMessageW.reset_mock()
+    res_priv = close_app("Zen private browsing")
+    assert "1 window" in res_priv
+    windll.user32.PostMessageW.assert_called_once_with(777, 0x0010, 0, 0)
+
+    # "close this" and "minimize this" act on the active foreground window.
+    windll.user32.PostMessageW.reset_mock()
+    assert "1 window" in close_app("this")
+    windll.user32.PostMessageW.assert_called_once_with(777, 0x0010, 0, 0)
+
+    assert "Minimized" in manage_window("this", "minimize")
+    windll.user32.ShowWindow.assert_called_with(777, 6)
+
+
+def test_clipboard_get_and_set(monkeypatch):
+    clipboard_state = {"text": "copied link"}
+
+    def fake_run(cmd, **kwargs):
+        script = cmd[-1]
+        if "Get-Clipboard" in script:
+            return SimpleNamespace(stdout=clipboard_state["text"], returncode=0)
+        if "Set-Clipboard" in script:
+            clipboard_state["text"] = kwargs.get("input", "")
+            return SimpleNamespace(stdout="", returncode=0)
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr("maya.skills.system.subprocess.run", fake_run)
+
+    assert get_clipboard() == "copied link"
+    assert set_clipboard("new value") == "Copied text to clipboard."
+    assert get_clipboard() == "new value"

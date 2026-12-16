@@ -1,7 +1,7 @@
 {"id": "single-01", "category": "single_tool", "prompt": "Maya, lock my laptop", "expected_tools": ["lock_laptop"], "expected_args": [{}]}
 {"id": "single-02", "category": "single_tool", "prompt": "What is my battery percentage?", "expected_tools": ["battery_status"], "expected_args": [{}]}
 {"id": "single-03", "category": "single_tool", "prompt": "Open VS Code", "expected_tools": ["open_app"], "expected_args": [{"name": "vscode"}]}
-{"id": "single-04", "category": "single_tool", "prompt": "Play Chunri on Spotify", "expected_tools": ["play_song"], "expected_args": [{"query": "Chunri"}]}
+{"id": "single-04", "category": "single_tool", "prompt": "Play any of my playlists on Spotify", "expected_tools": ["play_spotify_playlist"], "expected_args": [{"name": "any"}]}
 {"id": "single-05", "category": "single_tool", "prompt": "Turn volume up by 15", "expected_tools": ["adjust_volume"], "expected_args": [{"delta": 15}]}
 {"id": "single-06", "category": "single_tool", "prompt": "Set volume to 30", "expected_tools": ["set_volume"], "expected_args": [{"level": 30}]}
 {"id": "single-07", "category": "single_tool", "prompt": "Mute my laptop", "expected_tools": ["mute_volume"], "expected_args": [{"mute": true}]}
@@ -9,18 +9,18 @@
 {"id": "single-09", "category": "single_tool", "prompt": "Set brightness to 70", "expected_tools": ["set_brightness"], "expected_args": [{"level": 70}]}
 {"id": "single-10", "category": "single_tool", "prompt": "Pause the music", "expected_tools": ["media_control"], "expected_args": [{"action": "play_pause"}]}
 {"id": "single-11", "category": "single_tool", "prompt": "Find my resume", "expected_tools": ["find_files"], "expected_args": [{"query": "resume"}]}
-{"id": "single-12", "category": "single_tool", "prompt": "Open https://docs.python.org", "expected_tools": ["open_url"], "expected_args": [{"url": "https://docs.python.org"}]}
-{"id": "single-13", "category": "single_tool", "prompt": "Search Google for FastMCP docs", "expected_tools": ["web_search"], "expected_args": [{"query": "FastMCP docs"}]}
+{"id": "single-12", "category": "single_tool", "prompt": "Open Netflix on Zen", "expected_tools": ["open_url"], "expected_args": [{"url": "https://netflix.com", "browser": "zen"}]}
+{"id": "single-13", "category": "single_tool", "prompt": "Play Pasoori on YouTube in Brave", "expected_tools": ["play_youtube"], "expected_args": [{"query": "Pasoori", "browser": "brave"}]}
 {"id": "single-14", "category": "single_tool", "prompt": "Check my CPU and RAM usage", "expected_tools": ["system_stats"], "expected_args": [{}]}
-{"id": "single-15", "category": "single_tool", "prompt": "Set a 60 second timer for tea", "expected_tools": ["set_timer"], "expected_args": [{"seconds": 60, "label": "tea"}]}
+{"id": "single-15", "category": "single_tool", "prompt": "Set an alarm for 7 AM called Wake up", "expected_tools": ["set_alarm"], "expected_args": [{"time_str": "7 AM", "label": "Wake up"}]}
 {"id": "multi-01", "category": "multi_tool", "prompt": "Mute the volume and lock my laptop", "expected_tools": ["mute_volume", "lock_laptop"], "expected_args": [{"mute": true}, {}]}
 {"id": "multi-02", "category": "multi_tool", "prompt": "List what is open and minimize Zen", "expected_tools": ["list_open_apps", "manage_window"], "expected_args": [{}, {"name": "zen", "action": "minimize"}]}
-{"id": "multi-03", "category": "multi_tool", "prompt": "Set volume to 40 then play Kesariya on Spotify", "expected_tools": ["set_volume", "play_song"], "expected_args": [{"level": 40}, {"query": "Kesariya"}]}
+{"id": "multi-03", "category": "multi_tool", "prompt": "Open YouTube in Brave and then play Raat Bhar on that", "expected_tools": ["open_url", "play_youtube"], "expected_args": [{"url": "https://youtube.com", "browser": "brave"}, {"query": "Raat Bhar", "browser": "brave", "reuse_tab": true}]}
 {"id": "multi-04", "category": "multi_tool", "prompt": "Take a screenshot and open Notepad", "expected_tools": ["take_screenshot", "open_app"], "expected_args": [{}, {"name": "notepad"}]}
 {"id": "multi-05", "category": "multi_tool", "prompt": "Find my resume and open it", "expected_tools": ["find_files", "open_path"], "expected_args": [{"query": "resume"}, {"path": "C:/Users/demo/Documents/resume.pdf"}]}
 {"id": "multi-06", "category": "multi_tool", "prompt": "Save a note titled Ideas with buy milk and then list my notes", "expected_tools": ["save_note", "list_notes"], "expected_args": [{"title": "Ideas", "content": "buy milk"}, {}]}
 {"id": "multi-07", "category": "multi_tool", "prompt": "Lower brightness by 20 and raise volume by 10", "expected_tools": ["adjust_brightness", "adjust_volume"], "expected_args": [{"delta": -20}, {"delta": 10}]}
-{"id": "multi-08", "category": "multi_tool", "prompt": "Search the web for UV Python docs and open Chrome", "expected_tools": ["web_search", "open_app"], "expected_args": [{"query": "UV Python docs"}, {"name": "chrome"}]}
+{"id": "multi-08", "category": "multi_tool", "prompt": "Close Zen private browsing and open Zen", "expected_tools": ["close_app", "open_app"], "expected_args": [{"name": "Zen private browsing"}, {"name": "zen"}]}
 {"id": "multi-09", "category": "multi_tool", "prompt": "Create a txt document called Agenda with kickoff at 10 and set a 300 second timer for meeting", "expected_tools": ["create_document", "set_timer"], "expected_args": [{"title": "Agenda", "content": "kickoff at 10", "format": "txt"}, {"seconds": 300, "label": "meeting"}]}
 {"id": "multi-10", "category": "multi_tool", "prompt": "Unmute the speakers and set volume to 65", "expected_tools": ["mute_volume", "set_volume"], "expected_args": [{"mute": false}, {"level": 65}]}
 {"id": "notool-01", "category": "no_tool", "prompt": "Hi Maya, how are you?", "expected_tools": [], "expected_args": []}

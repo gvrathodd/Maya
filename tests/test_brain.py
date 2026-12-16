@@ -15,7 +15,7 @@ from openai import (
 )
 from openai.types.chat import ChatCompletion
 
-from maya.brain import SAFE, ask, make_client, run_tool
+from maya.brain import SAFE, ask, make_client, run_tool, trim_history
 from maya.hub import hub
 from maya.main import main, parse_command, process_turn
 
@@ -282,10 +282,13 @@ def test_safe_list_excludes_destructive_tools():
         "battery_status",
         "open_app",
         "list_open_apps",
+        "get_active_window",
         "close_app",
         "manage_window",
         "play_song",
         "media_control",
+        "list_spotify_playlists",
+        "play_spotify_playlist",
         "get_volume",
         "set_volume",
         "adjust_volume",
@@ -295,17 +298,54 @@ def test_safe_list_excludes_destructive_tools():
         "adjust_brightness",
         "take_screenshot",
         "system_stats",
+        "get_clipboard",
+        "set_clipboard",
         "find_files",
         "open_path",
         "create_document",
         "open_url",
         "web_search",
+        "play_youtube",
         "save_note",
         "list_notes",
         "set_timer",
+        "list_timers",
+        "cancel_timer",
         "set_reminder",
+        "set_alarm",
+        "list_alarms",
+        "cancel_alarm",
     }
     assert expected_safe.issubset(SAFE)
+
+
+async def test_system_prompt_injects_current_datetime_and_browser_honesty_rules(monkeypatch):
+    from datetime import datetime
+
+    fixed_now = datetime(2026, 12, 17, 23, 15)
+    monkeypatch.setattr("maya.brain._current_local_datetime", lambda: fixed_now)
+
+    calls_log = []
+    async with Client(hub) as mcp:
+        reply = await ask(
+            "open netflix on zen",
+            [],
+            mcp,
+            lambda *a: False,
+            fake(completion(content="Opened Netflix in Zen."), calls_log=calls_log),
+        )
+    assert reply == "Opened Netflix in Zen."
+    sys_msg = calls_log[0][1]["messages"][0]
+    assert sys_msg["role"] == "system"
+    content = sys_msg["content"]
+    assert "2026-12-17" in content
+    assert "Thursday" in content
+    assert "23:15" in content
+    assert "browser=" in content
+    assert "play_youtube" in content
+    assert "reuse_tab=True" in content
+    assert "phonetic" in content.lower()
+    assert "error" in content.lower()
 
 
 async def test_fast_media_and_system_shortcuts(monkeypatch):
@@ -332,7 +372,85 @@ async def test_fast_media_and_system_shortcuts(monkeypatch):
         r2 = await process_turn("next track", history, mcp, lambda *a: False)
         r3 = await process_turn("system stats", history, mcp, lambda *a: False)
 
-    assert "play_pause" in r1
-    assert "next" in r2
+    assert r1 == "Toggled playback."
+    assert r2 == "Skipped to next track."
     assert "CPU: 12%" in r3
     assert len(history) == 6
+
+
+def test_trim_history_respects_max_turns_and_preserves_tool_pairs(monkeypatch):
+    history = [
+        {"role": "tool", "tool_call_id": "orphan", "content": "x"},
+        {"role": "user", "content": "turn 1"},
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {"role": "assistant", "content": "r1"},
+        {"role": "user", "content": "turn 2"},
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c2", "content": "ok2"},
+        {"role": "assistant", "content": "r2"},
+        {"role": "user", "content": "turn 3"},
+        {"role": "assistant", "content": "r3"},
+    ]
+    trim_history(history, max_turns=2)
+    assert history[0] == {"role": "user", "content": "turn 2"}
+    assert [m for m in history if m["role"] == "user"] == [
+        {"role": "user", "content": "turn 2"},
+        {"role": "user", "content": "turn 3"},
+    ]
+    assert history[1]["tool_calls"][0]["id"] == "c2"
+    assert history[2]["role"] == "tool"
+
+    monkeypatch.setenv("MAYA_MAX_HISTORY_TURNS", "1")
+    trim_history(history)
+    assert history == [
+        {"role": "user", "content": "turn 3"},
+        {"role": "assistant", "content": "r3"},
+    ]
+
+
+async def test_ask_with_audio_wav_b64_sends_to_gemini_only_and_not_history():
+    calls_log = []
+    history = []
+    async with Client(hub) as mcp:
+        reply = await ask(
+            "play aradh bhar on spotify",
+            history,
+            mcp,
+            lambda *a: False,
+            fake(completion(content="Playing Raat Bhar."), calls_log=calls_log),
+            audio_wav_b64="ZmFrZXdhdg==",
+        )
+    assert reply == "Playing Raat Bhar."
+    # Gemini received multimodal content with input_audio.
+    sent_user = calls_log[0][1]["messages"][-1]
+    assert sent_user["role"] == "user"
+    assert isinstance(sent_user["content"], list)
+    assert any(p.get("type") == "input_audio" and p["input_audio"]["data"] == "ZmFrZXdhdg==" for p in sent_user["content"])
+    # History stores plain text only (no base64 audio).
+    assert history[0] == {"role": "user", "content": "play aradh bhar on spotify"}
+    assert "ZmFrZXdhdg==" not in str(history)
+
+    # Fallback to Qwen strips input_audio back to plain text.
+    qwen_calls = []
+    down = APIConnectionError(request=httpx2.Request("POST", "http://x"))
+    async with Client(hub) as mcp:
+        reply2 = await ask(
+            "play aradh bhar on spotify",
+            [],
+            mcp,
+            lambda *a: False,
+            fake(down, completion(content="Fallback ok."), calls_log=qwen_calls),
+            audio_wav_b64="ZmFrZXdhdg==",
+        )
+    assert reply2 == "Fallback ok."
+    qwen_user = qwen_calls[1][1]["messages"][-1]
+    assert qwen_user["role"] == "user"
+    assert isinstance(qwen_user["content"], str)
+    assert "ZmFrZXdhdg==" not in qwen_user["content"]

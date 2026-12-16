@@ -1,7 +1,24 @@
+import base64
+import io
+import wave
 from collections.abc import Callable
 
 import numpy as np
 import sounddevice as sd
+
+
+def encode_wav_base64(audio: np.ndarray, sample_rate: int = 16000) -> str:
+    """Encode 1D float32 audio in [-1.0, 1.0] into base64 16-bit mono PCM WAV."""
+    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    clipped = np.clip(arr, -1.0, 1.0)
+    pcm16 = (clipped * 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm16.tobytes())
+    return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 class Recorder:

@@ -3,9 +3,17 @@ import os
 import numpy as np
 from faster_whisper import WhisperModel
 
+DEFAULT_WHISPER_MODEL = "small.en"
+DEFAULT_WHISPER_LANGUAGE = "en"
+DEFAULT_INITIAL_PROMPT = (
+    "Hey Maya. Indian English voice commands with Hindi song titles and desktop apps: "
+    "Zen, Brave, Chrome, Spotify, YouTube, Netflix, VS Code, pause, play, next, "
+    "previous, volume, brightness, alarm, timer."
+)
+
 
 class Transcriber:
-    """CPU int8 faster-whisper transcriber kept warm across turns."""
+    """CPU int8 faster-whisper transcriber tuned for Indian English & Hinglish."""
 
     def __init__(
         self,
@@ -13,13 +21,31 @@ class Transcriber:
         device: str = "cpu",
         compute_type: str = "int8",
         vad_filter: bool = True,
+        language: str | None = None,
+        initial_prompt: str | None = None,
     ) -> None:
         self.model_name = (
-            model_name or os.getenv("WHISPER_MODEL", "small.en")
-        ).strip() or "small.en"
+            model_name or os.getenv("WHISPER_MODEL", DEFAULT_WHISPER_MODEL)
+        ).strip() or DEFAULT_WHISPER_MODEL
         self.device = device
         self.compute_type = compute_type
         self.vad_filter = vad_filter
+
+        raw_lang = (
+            language
+            if language is not None
+            else os.getenv("WHISPER_LANGUAGE", DEFAULT_WHISPER_LANGUAGE)
+        ).strip()
+        self.language: str | None = (
+            None if (not raw_lang or raw_lang.lower() == "auto") else raw_lang
+        )
+
+        if initial_prompt is not None:
+            self.initial_prompt = initial_prompt
+        else:
+            env_prompt = os.getenv("WHISPER_INITIAL_PROMPT", "").strip()
+            self.initial_prompt = env_prompt or DEFAULT_INITIAL_PROMPT
+
         self._model: WhisperModel | None = None
 
     def load(self) -> WhisperModel:
@@ -38,9 +64,12 @@ class Transcriber:
             return ""
         arr = np.asarray(audio, dtype=np.float32).reshape(-1)
         model = self.load()
-        segments, _info = model.transcribe(
-            arr,
-            vad_filter=self.vad_filter,
-            condition_on_previous_text=False,
-        )
+        kwargs: dict = {
+            "vad_filter": self.vad_filter,
+            "condition_on_previous_text": False,
+            "initial_prompt": self.initial_prompt,
+        }
+        if not self.model_name.lower().endswith(".en") and self.language is not None:
+            kwargs["language"] = self.language
+        segments, _info = model.transcribe(arr, **kwargs)
         return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()

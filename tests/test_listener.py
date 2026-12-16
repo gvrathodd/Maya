@@ -190,6 +190,20 @@ def test_wake_listener_followup_mode_skips_wake_word_and_expires(monkeypatch):
     assert listener.listen_for_command(in_followup=True) is None
 
 
+def test_wake_listener_with_audio_returns_command_and_clip(monkeypatch):
+    monkeypatch.setenv("WAKE_ENGINE", "vad_whisper")
+    monkeypatch.setenv("MAYA_BEEP", "no")
+    expected_clip = np.full(8000, 0.25, dtype=np.float32)
+    fake_vad = SimpleNamespace(record_utterance=lambda idle_timeout=None: expected_clip)
+    fake_stt = SimpleNamespace(transcribe=lambda audio: "Hey Maya, play Raat Bhar on Spotify")
+
+    listener = WakeListener(vad=fake_vad, transcriber=fake_stt)
+    text, audio = listener.listen_for_command_with_audio(in_followup=False)
+
+    assert text == "play Raat Bhar on Spotify"
+    assert audio is expected_clip
+
+
 def test_wake_listener_oww_mode_triggers_and_records_command(monkeypatch, tmp_path):
     monkeypatch.setenv("WAKE_ENGINE", "oww")
     monkeypatch.setenv("WAKE_WORD_MODEL", "hey_jarvis")

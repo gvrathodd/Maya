@@ -215,29 +215,31 @@ class WakeListener:
                     model.reset()
                     return
 
-    def _capture_followup(self) -> str | None:
+    def _capture_followup_with_audio(self) -> tuple[str | None, np.ndarray | None]:
         audio = self.vad.record_utterance(idle_timeout=self.followup_window_sec)
         if audio is None:
-            return None
+            return None, None
         text = self.transcriber.transcribe(audio).strip()
         if not text:
-            return None
+            return None, None
         woke, remainder = extract_wake_command(text)
         if woke:
-            return remainder or None
-        return text
+            return (remainder or None), (audio if remainder else None)
+        return text, audio
 
-    def listen_for_command(self, in_followup: bool = False) -> str | None:
-        """Listen for a command via follow-up window or wake phrase/model."""
+    def listen_for_command_with_audio(
+        self, in_followup: bool = False
+    ) -> tuple[str | None, np.ndarray | None]:
+        """Listen for a command and return (command_text, raw_float32_audio)."""
         if in_followup:
-            return self._capture_followup()
+            return self._capture_followup_with_audio()
 
         if self.engine == "oww":
             self._wait_for_oww_wake()
             self._beep_if_enabled()
             if self.speaker is not None:
                 self.speaker.speak("Yes?")
-            return self._capture_followup()
+            return self._capture_followup_with_audio()
 
         while True:
             audio = self.vad.record_utterance()
@@ -251,7 +253,12 @@ class WakeListener:
                 continue
             self._beep_if_enabled()
             if remainder:
-                return remainder
+                return remainder, audio
             if self.speaker is not None:
                 self.speaker.speak("Yes?")
-            return self._capture_followup()
+            return self._capture_followup_with_audio()
+
+    def listen_for_command(self, in_followup: bool = False) -> str | None:
+        """Listen for a command via follow-up window or wake phrase/model."""
+        text, _audio = self.listen_for_command_with_audio(in_followup=in_followup)
+        return text

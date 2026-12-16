@@ -1,4 +1,5 @@
 import ctypes
+import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -154,3 +155,32 @@ def system_stats() -> str:
         f"RAM: {vm.used / gb:.1f}/{vm.total / gb:.1f} GB ({vm.percent:.0f}%), "
         f"Disk ({drive}): {disk.free / gb:.1f}/{disk.total / gb:.1f} GB free"
     )
+
+
+@mcp.tool
+def get_clipboard() -> str:
+    """Read the current plain-text contents of the Windows clipboard."""
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout or ""
+
+
+@mcp.tool
+def set_clipboard(text: str) -> str:
+    """Copy plain text onto the Windows clipboard."""
+    subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "[Console]::In.ReadToEnd() | Set-Clipboard",
+        ],
+        input=text,
+        text=True,
+        check=True,
+    )
+    return "Copied text to clipboard."
