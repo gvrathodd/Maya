@@ -15,7 +15,7 @@ from openai import (
 )
 from openai.types.chat import ChatCompletion
 
-from maya.brain import ask, make_client, run_tool
+from maya.brain import SAFE, ask, make_client, run_tool
 from maya.hub import hub
 from maya.main import main, parse_command, process_turn
 
@@ -271,3 +271,30 @@ async def test_main_uses_to_thread_for_input(monkeypatch):
     assert len(recorded) == 1
     assert recorded[0][0] is input
     assert recorded[0][1] == ("You: ",)
+
+
+def test_safe_list_excludes_destructive_tools():
+    assert "delete_file" not in SAFE
+    assert "overwrite_document" not in SAFE
+    expected_safe = {
+        "lock_laptop",
+        "battery_status",
+        "open_app",
+        "play_song",
+        "get_volume",
+        "set_volume",
+        "mute_volume",
+        "get_brightness",
+        "set_brightness",
+        "take_screenshot",
+        "find_files",
+        "open_path",
+        "create_document",
+        "open_url",
+        "web_search",
+        "save_note",
+        "list_notes",
+        "set_timer",
+        "set_reminder",
+    }
+    assert expected_safe.issubset(SAFE)

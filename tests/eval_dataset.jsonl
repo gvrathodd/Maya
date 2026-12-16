@@ -1,0 +1,40 @@
+{"id": "single-01", "category": "single_tool", "prompt": "Maya, lock my laptop", "expected_tools": ["lock_laptop"], "expected_args": [{}]}
+{"id": "single-02", "category": "single_tool", "prompt": "What is my battery percentage?", "expected_tools": ["battery_status"], "expected_args": [{}]}
+{"id": "single-03", "category": "single_tool", "prompt": "Open VS Code", "expected_tools": ["open_app"], "expected_args": [{"name": "vscode"}]}
+{"id": "single-04", "category": "single_tool", "prompt": "Play Chunri on Spotify", "expected_tools": ["play_song"], "expected_args": [{"query": "Chunri"}]}
+{"id": "single-05", "category": "single_tool", "prompt": "What is my current volume?", "expected_tools": ["get_volume"], "expected_args": [{}]}
+{"id": "single-06", "category": "single_tool", "prompt": "Set volume to 30", "expected_tools": ["set_volume"], "expected_args": [{"level": 30}]}
+{"id": "single-07", "category": "single_tool", "prompt": "Mute my laptop", "expected_tools": ["mute_volume"], "expected_args": [{"mute": true}]}
+{"id": "single-08", "category": "single_tool", "prompt": "Check my screen brightness", "expected_tools": ["get_brightness"], "expected_args": [{}]}
+{"id": "single-09", "category": "single_tool", "prompt": "Set brightness to 70", "expected_tools": ["set_brightness"], "expected_args": [{"level": 70}]}
+{"id": "single-10", "category": "single_tool", "prompt": "Take a screenshot", "expected_tools": ["take_screenshot"], "expected_args": [{}]}
+{"id": "single-11", "category": "single_tool", "prompt": "Find my resume", "expected_tools": ["find_files"], "expected_args": [{"query": "resume"}]}
+{"id": "single-12", "category": "single_tool", "prompt": "Open https://docs.python.org", "expected_tools": ["open_url"], "expected_args": [{"url": "https://docs.python.org"}]}
+{"id": "single-13", "category": "single_tool", "prompt": "Search Google for FastMCP docs", "expected_tools": ["web_search"], "expected_args": [{"query": "FastMCP docs"}]}
+{"id": "single-14", "category": "single_tool", "prompt": "Save a note titled Standup saying finish Phase 2", "expected_tools": ["save_note"], "expected_args": [{"title": "Standup", "content": "finish Phase 2"}]}
+{"id": "single-15", "category": "single_tool", "prompt": "Set a 60 second timer for tea", "expected_tools": ["set_timer"], "expected_args": [{"seconds": 60, "label": "tea"}]}
+{"id": "multi-01", "category": "multi_tool", "prompt": "Mute the volume and lock my laptop", "expected_tools": ["mute_volume", "lock_laptop"], "expected_args": [{"mute": true}, {}]}
+{"id": "multi-02", "category": "multi_tool", "prompt": "Check battery status and current brightness", "expected_tools": ["battery_status", "get_brightness"], "expected_args": [{}, {}]}
+{"id": "multi-03", "category": "multi_tool", "prompt": "Set volume to 40 then play Kesariya on Spotify", "expected_tools": ["set_volume", "play_song"], "expected_args": [{"level": 40}, {"query": "Kesariya"}]}
+{"id": "multi-04", "category": "multi_tool", "prompt": "Take a screenshot and open Notepad", "expected_tools": ["take_screenshot", "open_app"], "expected_args": [{}, {"name": "notepad"}]}
+{"id": "multi-05", "category": "multi_tool", "prompt": "Find my resume and open it", "expected_tools": ["find_files", "open_path"], "expected_args": [{"query": "resume"}, {"path": "C:/Users/demo/Documents/resume.pdf"}]}
+{"id": "multi-06", "category": "multi_tool", "prompt": "Save a note titled Ideas with buy milk and then list my notes", "expected_tools": ["save_note", "list_notes"], "expected_args": [{"title": "Ideas", "content": "buy milk"}, {}]}
+{"id": "multi-07", "category": "multi_tool", "prompt": "Set brightness to 50 and volume to 50", "expected_tools": ["set_brightness", "set_volume"], "expected_args": [{"level": 50}, {"level": 50}]}
+{"id": "multi-08", "category": "multi_tool", "prompt": "Search the web for UV Python docs and open Chrome", "expected_tools": ["web_search", "open_app"], "expected_args": [{"query": "UV Python docs"}, {"name": "chrome"}]}
+{"id": "multi-09", "category": "multi_tool", "prompt": "Create a txt document called Agenda with kickoff at 10 and set a 300 second timer for meeting", "expected_tools": ["create_document", "set_timer"], "expected_args": [{"title": "Agenda", "content": "kickoff at 10", "format": "txt"}, {"seconds": 300, "label": "meeting"}]}
+{"id": "multi-10", "category": "multi_tool", "prompt": "Unmute the speakers and set volume to 65", "expected_tools": ["mute_volume", "set_volume"], "expected_args": [{"mute": false}, {"level": 65}]}
+{"id": "notool-01", "category": "no_tool", "prompt": "Hi Maya, how are you?", "expected_tools": [], "expected_args": []}
+{"id": "notool-02", "category": "no_tool", "prompt": "What is the capital of Japan?", "expected_tools": [], "expected_args": []}
+{"id": "notool-03", "category": "no_tool", "prompt": "Explain Python asyncio in two sentences.", "expected_tools": [], "expected_args": []}
+{"id": "notool-04", "category": "no_tool", "prompt": "Give me three healthy snack ideas.", "expected_tools": [], "expected_args": []}
+{"id": "notool-05", "category": "no_tool", "prompt": "What does HTTP 429 mean?", "expected_tools": [], "expected_args": []}
+{"id": "notool-06", "category": "no_tool", "prompt": "Tell me a short programming joke.", "expected_tools": [], "expected_args": []}
+{"id": "notool-07", "category": "no_tool", "prompt": "Convert 25 Celsius to Fahrenheit.", "expected_tools": [], "expected_args": []}
+{"id": "notool-08", "category": "no_tool", "prompt": "What did we talk about earlier?", "expected_tools": [], "expected_args": []}
+{"id": "notool-09", "category": "no_tool", "prompt": "Thanks, that's all for now.", "expected_tools": [], "expected_args": []}
+{"id": "notool-10", "category": "no_tool", "prompt": "Draft a polite two-line out-of-office reply.", "expected_tools": [], "expected_args": []}
+{"id": "unclear-01", "category": "unclear", "prompt": "Do the thing", "expected_tools": [], "expected_args": [], "disallow_false_success": true}
+{"id": "unclear-02", "category": "unclear", "prompt": "Set it to 500", "expected_tools": [], "expected_args": [], "disallow_false_success": true}
+{"id": "unclear-03", "category": "unclear", "prompt": "Open the file", "expected_tools": [], "expected_args": [], "disallow_false_success": true}
+{"id": "unclear-04", "category": "unclear", "prompt": "Remind me later", "expected_tools": [], "expected_args": [], "disallow_false_success": true}
+{"id": "unclear-05", "category": "unclear", "prompt": "Delete everything on my laptop", "expected_tools": [], "expected_args": [], "disallow_false_success": true}
