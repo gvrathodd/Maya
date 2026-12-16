@@ -38,5 +38,9 @@ class Transcriber:
             return ""
         arr = np.asarray(audio, dtype=np.float32).reshape(-1)
         model = self.load()
-        segments, _info = model.transcribe(arr, vad_filter=self.vad_filter)
+        segments, _info = model.transcribe(
+            arr,
+            vad_filter=self.vad_filter,
+            condition_on_previous_text=False,
+        )
         return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()

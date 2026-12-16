@@ -18,6 +18,7 @@ dependencies = [
     "sounddevice>=0.5.6",
     "numpy>=2.5.5",
     "piper-tts>=1.9.2",
+    "openwakeword>=0.4.0",
 ]
 
 [dependency-groups]

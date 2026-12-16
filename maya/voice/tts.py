@@ -1,11 +1,15 @@
 import os
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
 import sounddevice as sd
 from piper_tts import PiperVoice
 from piper_tts.download_voices import download_voice
+
+DEFAULT_VOICE = "en_GB-alba-medium"
+_TRAILING_SILENCE_SEC = 0.15
 
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:https?://|mailto:)[^)]+\)")
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -31,7 +35,7 @@ def clean_for_speech(text: str) -> str:
 
 
 class Speaker:
-    """Local neural Piper TTS speaker streaming half-duplex audio chunks."""
+    """Local neural Piper TTS speaker using blocking half-duplex playback."""
 
     def __init__(
         self,
@@ -39,8 +43,8 @@ class Speaker:
         voices_dir: Path | None = None,
     ) -> None:
         self.voice_name = (
-            voice_name or os.getenv("PIPER_VOICE", "en_US-amy-medium")
-        ).strip() or "en_US-amy-medium"
+            voice_name or os.getenv("PIPER_VOICE", DEFAULT_VOICE)
+        ).strip() or DEFAULT_VOICE
         self.voices_dir = voices_dir or _default_voices_dir()
         self._voice: PiperVoice | None = None
 
@@ -64,30 +68,24 @@ class Speaker:
         return self._voice
 
     def speak(self, text: str) -> None:
-        """Synthesize and stream text synchronously through sounddevice.OutputStream."""
+        """Synthesize full reply, pad 150ms silence, and play synchronously."""
         clean = clean_for_speech(text)
         if not clean:
             return
-        voice = self.load()
-        stream = None
-        current_rate: int | None = None
         try:
+            voice = self.load()
+            chunks: list[np.ndarray] = []
+            sample_rate = 22050
             for chunk in voice.synthesize(clean):
-                audio = np.asarray(chunk.audio_float_array, dtype=np.float32)
-                if audio.size == 0:
-                    continue
-                rate = int(chunk.sample_rate)
-                if stream is None or rate != current_rate:
-                    if stream is not None:
-                        stream.stop()
-                        stream.close()
-                    stream = sd.OutputStream(
-                        samplerate=rate, channels=1, dtype="float32"
-                    )
-                    stream.start()
-                    current_rate = rate
-                stream.write(audio)
-        finally:
-            if stream is not None:
-                stream.stop()
-                stream.close()
+                arr = np.asarray(chunk.audio_float_array, dtype=np.float32).reshape(-1)
+                if arr.size > 0:
+                    chunks.append(arr)
+                    sample_rate = int(chunk.sample_rate)
+            if not chunks:
+                return
+            silence = np.zeros(int(sample_rate * _TRAILING_SILENCE_SEC), dtype=np.float32)
+            audio = np.ascontiguousarray(np.concatenate([*chunks, silence]), dtype=np.float32)
+            sd.play(audio, samplerate=sample_rate, blocking=True)
+            sd.wait()
+        except Exception as exc:
+            print(f"TTS playback error: {exc}", file=sys.stderr)

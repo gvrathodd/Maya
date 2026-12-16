@@ -100,6 +100,7 @@ def test_transcriber_loads_once_and_transcribes_array(monkeypatch):
     assert len(transcribe_calls) == 2
     assert isinstance(transcribe_calls[0][0], np.ndarray)
     assert transcribe_calls[0][1]["vad_filter"] is True
+    assert transcribe_calls[0][1]["condition_on_previous_text"] is False
     assert stt.transcribe(np.array([], dtype=np.float32)) == ""
 
 
@@ -114,13 +115,17 @@ def test_clean_for_speech_strips_markdown_and_urls():
     assert "Docs" in cleaned
 
 
-def test_speaker_auto_downloads_to_localappdata_caches_and_streams(monkeypatch, tmp_path):
+def test_speaker_defaults_to_alba_and_plays_padded_contiguous_audio(monkeypatch, tmp_path):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.delenv("PIPER_VOICE", raising=False)
+    assert Speaker().voice_name == "en_GB-alba-medium"
+
     monkeypatch.setenv("PIPER_VOICE", "en_US-lessac-medium")
 
     downloads = []
     loads = []
-    streams = []
+    play_calls = []
+    wait_calls = []
 
     def fake_download(voice_name, download_dir):
         downloads.append((voice_name, Path(download_dir)))
@@ -146,32 +151,13 @@ def test_speaker_auto_downloads_to_localappdata_caches_and_streams(monkeypatch, 
         loads.append((Path(model_path), Path(config_path), use_cuda))
         return FakeVoice()
 
-    class FakeOutputStream:
-        def __init__(self, samplerate, channels, dtype):
-            self.samplerate = samplerate
-            self.channels = channels
-            self.dtype = dtype
-            self.started = False
-            self.stopped = False
-            self.closed = False
-            self.written = []
-            streams.append(self)
-
-        def start(self):
-            self.started = True
-
-        def write(self, data):
-            self.written.append(data.copy())
-
-        def stop(self):
-            self.stopped = True
-
-        def close(self):
-            self.closed = True
+    def fake_play(data, samplerate=None, blocking=False):
+        play_calls.append((data.copy(), samplerate, blocking))
 
     monkeypatch.setattr("maya.voice.tts.download_voice", fake_download)
     monkeypatch.setattr("maya.voice.tts.PiperVoice.load", fake_load)
-    monkeypatch.setattr("maya.voice.tts.sd.OutputStream", FakeOutputStream)
+    monkeypatch.setattr("maya.voice.tts.sd.play", fake_play)
+    monkeypatch.setattr("maya.voice.tts.sd.wait", lambda: wait_calls.append(True))
 
     speaker = Speaker()
     speaker.speak("**Battery** is `80%` at https://example.com")
@@ -184,29 +170,66 @@ def test_speaker_auto_downloads_to_localappdata_caches_and_streams(monkeypatch, 
     assert loads[0][1] == expected_dir / "en_US-lessac-medium.onnx.json"
     assert loads[0][2] is False
     assert synthesized_texts[0] == "Battery is 80% at"
-    assert len(streams) == 2
-    assert streams[0].samplerate == 22050
-    assert streams[0].channels == 1
-    assert streams[0].dtype == "float32"
-    assert len(streams[0].written) == 2
-    assert streams[0].started and streams[0].stopped and streams[0].closed
+    assert len(play_calls) == 2
+    assert len(wait_calls) == 2
+
+    audio0, sr0, blocking0 = play_calls[0]
+    pad_samples = int(22050 * 0.15)
+    assert sr0 == 22050
+    assert blocking0 is True
+    assert audio0.dtype == np.float32
+    assert audio0.ndim == 1
+    assert audio0.size == 4 + pad_samples
+    assert np.allclose(audio0[:4], [0.1, 0.2, 0.3, 0.4])
+    assert np.all(audio0[4:] == 0.0)
+
+
+def test_speaker_surfaces_playback_error(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    voices_dir = tmp_path / "maya" / "voices"
+    voices_dir.mkdir(parents=True)
+    (voices_dir / "en_GB-alba-medium.onnx").write_bytes(b"onnx")
+    (voices_dir / "en_GB-alba-medium.onnx.json").write_text("{}", encoding="utf-8")
+
+    class FakeVoice:
+        def synthesize(self, text):
+            yield SimpleNamespace(
+                audio_float_array=np.array([0.1, 0.2], dtype=np.float32),
+                sample_rate=22050,
+            )
+
+    monkeypatch.setattr("maya.voice.tts.PiperVoice.load", lambda *a, **kw: FakeVoice())
+    monkeypatch.setattr(
+        "maya.voice.tts.sd.play",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("WASAPI device lost")),
+    )
+
+    Speaker(voices_dir=voices_dir).speak("Hello")
+    captured = capsys.readouterr()
+    assert "WASAPI device lost" in (captured.out + captured.err)
 
 
 def test_parse_args_flags():
     default = parse_args([])
     assert default.voice is False
+    assert default.ptt is False
     assert default.no_tts is False
 
     voice_only = parse_args(["--voice"])
     assert voice_only.voice is True
+    assert voice_only.ptt is False
     assert voice_only.no_tts is False
+
+    ptt_only = parse_args(["--ptt"])
+    assert ptt_only.ptt is True
+    assert ptt_only.voice is False
 
     voice_no_tts = parse_args(["--voice", "--no-tts"])
     assert voice_no_tts.voice is True
     assert voice_no_tts.no_tts is True
 
 
-async def test_voice_mode_fast_path_prints_before_speaking(monkeypatch):
+async def test_ptt_mode_fast_path_prints_before_speaking(monkeypatch):
     events = []
     clips = [np.ones(8000, dtype=np.float32), np.ones(8000, dtype=np.float32)]
     transcripts = ["Hey, Maya, battery status", "exit"]
@@ -247,7 +270,7 @@ async def test_voice_mode_fast_path_prints_before_speaking(monkeypatch):
 
     monkeypatch.setattr("maya.main.ask", fail_ask)
 
-    await main(voice=True, no_tts=False)
+    await main(ptt=True, no_tts=False)
 
     print_lines = [val for kind, val in events if kind == "print"]
     assert "You (voice): Hey, Maya, battery status" in print_lines
@@ -260,7 +283,7 @@ async def test_voice_mode_fast_path_prints_before_speaking(monkeypatch):
     assert maya_print_idx < speak_idx
 
 
-async def test_voice_mode_no_tts_and_typed_confirmation_on_destructive_tool(monkeypatch):
+async def test_ptt_mode_no_tts_and_typed_confirmation_on_destructive_tool(monkeypatch):
     clips = [np.ones(8000, dtype=np.float32)]
     transcripts = ["force close zen"]
     prompts = []
@@ -346,7 +369,146 @@ async def test_voice_mode_no_tts_and_typed_confirmation_on_destructive_tool(monk
     force_called = []
     monkeypatch.setattr("maya.skills.apps.psutil.process_iter", lambda attrs: force_called.append(attrs) or [])
 
-    await main(voice=True, no_tts=True)
+    await main(ptt=True, no_tts=True)
 
     assert any("[y/N]" in p and "force_close_app" in p for p in prompts)
     assert force_called == []
+
+
+async def test_hands_free_voice_mode_listens_speaks_and_tracks_followup(monkeypatch):
+    events = []
+    followup_flags = []
+    commands = ["battery status", "exit"]
+
+    class FakeTranscriber:
+        def load(self):
+            events.append(("load", "stt"))
+
+    class FakeSpeaker:
+        def load(self):
+            events.append(("load", "tts"))
+
+        def speak(self, text):
+            events.append(("speak", text))
+
+    class FakeWakeListener:
+        def __init__(self, transcriber=None, speaker=None):
+            self.followup_window_sec = 8.0
+
+        def listen_for_command(self, in_followup=False):
+            followup_flags.append(in_followup)
+            return commands.pop(0)
+
+    monkeypatch.setattr("maya.main.Transcriber", FakeTranscriber)
+    monkeypatch.setattr("maya.main.Speaker", FakeSpeaker)
+    monkeypatch.setattr("maya.main.WakeListener", FakeWakeListener)
+    monkeypatch.setattr(
+        "maya.skills.system.psutil.sensors_battery",
+        lambda: SimpleNamespace(percent=91.0, power_plugged=False),
+    )
+    monkeypatch.setattr(
+        "builtins.print",
+        lambda *args, **kwargs: events.append(("print", " ".join(map(str, args)))),
+    )
+
+    await main(voice=True, no_tts=False)
+
+    assert followup_flags == [False, True]
+    print_lines = [val for kind, val in events if kind == "print"]
+    assert any("Listening for 'Hey Maya'" in line for line in print_lines)
+    assert "You (voice): battery status" in print_lines
+    assert "Maya: 91%, on battery" in print_lines
+    assert ("speak", "91%, on battery") in events
+
+
+async def test_hands_free_voice_mode_speaks_confirm_prompt_for_destructive_tool(monkeypatch):
+    events = []
+    commands = ["force close zen", "exit"]
+
+    class FakeTranscriber:
+        def load(self):
+            pass
+
+    class FakeSpeaker:
+        def load(self):
+            pass
+
+        def speak(self, text):
+            events.append(("speak", text))
+
+    class FakeWakeListener:
+        def __init__(self, transcriber=None, speaker=None):
+            self.followup_window_sec = 8.0
+
+        def listen_for_command(self, in_followup=False):
+            return commands.pop(0)
+
+    monkeypatch.setattr("maya.main.Transcriber", FakeTranscriber)
+    monkeypatch.setattr("maya.main.Speaker", FakeSpeaker)
+    monkeypatch.setattr("maya.main.WakeListener", FakeWakeListener)
+
+    def fake_input(prompt=""):
+        events.append(("input", prompt))
+        return "n"
+
+    monkeypatch.setattr("builtins.input", fake_input)
+
+    tool_call_resp = ChatCompletion.model_validate(
+        {
+            "id": "c1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "fake",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "call-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "force_close_app",
+                                    "arguments": '{"name": "zen"}',
+                                },
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+    )
+    final_resp = ChatCompletion.model_validate(
+        {
+            "id": "c2",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "fake",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "Cancelled."},
+                }
+            ],
+        }
+    )
+    queue = [tool_call_resp, final_resp]
+
+    async def fake_create(**_):
+        return queue.pop(0)
+
+    fake_llm = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))
+    monkeypatch.setattr("maya.brain.make_client", lambda name: (fake_llm, name))
+
+    await main(voice=True, no_tts=False)
+
+    speak_confirm_idx = next(
+        i for i, e in enumerate(events) if e == ("speak", "Please confirm in the terminal")
+    )
+    input_idx = next(
+        i for i, e in enumerate(events) if e[0] == "input" and "[y/N]" in e[1]
+    )
+    assert speak_confirm_idx < input_idx
