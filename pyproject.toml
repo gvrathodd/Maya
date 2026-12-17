@@ -20,6 +20,7 @@ dependencies = [
     "piper-tts>=1.9.2",
     "openwakeword>=0.4.0",
     "pystray>=0.19.5",
+    "sherpa-onnx>=2.0.4",
 ]
 
 [project.gui-scripts]

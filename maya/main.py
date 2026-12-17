@@ -21,6 +21,7 @@ from maya.voice import (
     Transcriber,
     WakeListener,
     encode_wav_base64,
+    load_active_speaker_verifier,
 )
 
 load_dotenv()
@@ -210,7 +211,12 @@ async def _run_hands_free_loop(
     stats: SessionStats | None = None,
 ) -> None:
     transcriber, speaker = await _load_voice_io(no_tts)
+    speaker_verifier = await asyncio.to_thread(load_active_speaker_verifier)
     listener = WakeListener(transcriber=transcriber, speaker=speaker)
+    if speaker_verifier is not None:
+        listener.speaker_verifier = speaker_verifier
+    if stats is not None:
+        listener.stats = stats
     if stop_event is not None:
         listener.stop_event = stop_event
     if pause_event is not None:

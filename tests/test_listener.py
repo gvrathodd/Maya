@@ -260,3 +260,60 @@ def test_wake_listener_oww_mode_triggers_and_records_command(monkeypatch, tmp_pa
     assert stream_events[-1][0] == "close"
     assert len(beeps) == 1
     assert spoken == ["Yes?"]
+
+
+def test_wake_listener_speaker_verifier_gates_wake_and_followup_silently(monkeypatch):
+    from maya.runtime import SessionStats
+
+    monkeypatch.setenv("WAKE_ENGINE", "vad_whisper")
+    monkeypatch.setenv("MAYA_BEEP", "yes")
+    monkeypatch.setenv("SPEAKER_REJECT_REPLY", "no")
+
+    impostor_clip = np.full(8000, -0.3, dtype=np.float32)
+    standalone_impostor_clip = np.full(8000, -0.4, dtype=np.float32)
+    owner_clip = np.full(8000, 0.3, dtype=np.float32)
+    followup_impostor_clip = np.full(8000, -0.5, dtype=np.float32)
+    clips = [impostor_clip, standalone_impostor_clip, owner_clip, followup_impostor_clip]
+    transcripts = [
+        "Hey Maya, lock my laptop",
+        "Hey Maya",
+        "Hey Maya, battery status",
+        "open zen",
+    ]
+
+    fake_vad = SimpleNamespace(record_utterance=lambda idle_timeout=None: clips.pop(0))
+    fake_stt = SimpleNamespace(transcribe=lambda audio: transcripts.pop(0))
+    spoken = []
+    beeps = []
+    monkeypatch.setattr("maya.voice.listener._wake_beep", lambda: beeps.append(True))
+
+    class FakeVerifier:
+        threshold = 0.60
+
+        def verify(self, audio):
+            if float(np.mean(audio)) > 0:
+                return True, 0.88
+            return False, 0.22
+
+    stats = SessionStats()
+    listener = WakeListener(
+        vad=fake_vad,
+        transcriber=fake_stt,
+        speaker=SimpleNamespace(speak=spoken.append),
+        speaker_verifier=FakeVerifier(),
+        stats=stats,
+    )
+
+    cmd, audio = listener.listen_for_command_with_audio(in_followup=False)
+    assert cmd == "battery status"
+    assert audio is owner_clip
+    assert stats.rejected_speaker_count == 2
+    assert len(beeps) == 1
+    assert spoken == []
+
+    # Impostor hijacking follow-up window is also silently dropped
+    cmd_fu, audio_fu = listener.listen_for_command_with_audio(in_followup=True)
+    assert (cmd_fu, audio_fu) == (None, None)
+    assert stats.rejected_speaker_count == 3
+    assert spoken == []
+

@@ -120,11 +120,35 @@ class SessionStats:
     fast_count: int = 0
     gemini_count: int = 0
     error_count: int = 0
+    rejected_speaker_count: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def summary(self) -> str:
         with self._lock:
-            return f"FAST {self.fast_count} / Gemini {self.gemini_count}"
+            base = f"FAST {self.fast_count} / Gemini {self.gemini_count}"
+            if self.rejected_speaker_count > 0:
+                return f"{base} | Rejected {self.rejected_speaker_count}"
+            return base
+
+    def record_rejected_speaker(
+        self,
+        score: float,
+        threshold: float,
+        context: str = "wake",
+        logger: logging.Logger | None = None,
+    ) -> None:
+        with self._lock:
+            self.rejected_speaker_count += 1
+            rejected_total = self.rejected_speaker_count
+
+        target_logger = logger or logging.getLogger("maya")
+        target_logger.warning(
+            "Rejected unverified speaker (%s): cosine=%.3f < threshold=%.2f rejected_total=%d",
+            context,
+            score,
+            threshold,
+            rejected_total,
+        )
 
     def record_turn(
         self,

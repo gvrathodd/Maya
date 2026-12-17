@@ -103,6 +103,15 @@ def test_session_stats_counts_and_logs_latency(tmp_path):
         assert "FAST" in text and "12.3ms" in text
         assert "Gemini" in text and "345.6ms" in text
         assert "API down" in text
+
+        stats.record_rejected_speaker(score=0.25, threshold=0.60, context="wake", logger=logger)
+        assert stats.rejected_speaker_count == 1
+        assert stats.summary() == "FAST 1 / Gemini 2 | Rejected 1"
+        for h in logger.handlers:
+            h.flush()
+        text_after = log_file.read_text(encoding="utf-8")
+        assert "0.250" in text_after
+        assert "0.60" in text_after
     finally:
         _close_maya_handlers()
 

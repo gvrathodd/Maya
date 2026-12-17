@@ -1,4 +1,5 @@
 import inspect
+import logging
 import os
 import queue
 import re
@@ -187,6 +188,8 @@ class WakeListener:
         stop_event: threading.Event | None = None,
         pause_event: threading.Event | None = None,
         on_state_change: Callable[[str], None] | None = None,
+        speaker_verifier=None,
+        stats=None,
     ) -> None:
         self.vad = vad or VADRecorder()
         self.transcriber = transcriber
@@ -204,6 +207,8 @@ class WakeListener:
         self.stop_event = stop_event
         self.pause_event = pause_event
         self.on_state_change = on_state_change
+        self.speaker_verifier = speaker_verifier
+        self.stats = stats
         self._oww_model = None
 
     def _emit_state(self, state: str) -> None:
@@ -276,12 +281,42 @@ class WakeListener:
                     return True
         return False
 
+    def _verify_speaker(self, audio: np.ndarray | None, context: str) -> bool:
+        if self.speaker_verifier is None:
+            return True
+        allowed, score = self.speaker_verifier.verify(audio)
+        if allowed:
+            return True
+        threshold = float(getattr(self.speaker_verifier, "threshold", 0.0))
+        if self.stats is not None:
+            self.stats.record_rejected_speaker(
+                score=score, threshold=threshold, context=context
+            )
+        else:
+            logging.getLogger("maya").warning(
+                "Rejected unverified speaker (%s): cosine=%.3f < threshold=%.2f",
+                context,
+                score,
+                threshold,
+            )
+        if os.getenv("SPEAKER_REJECT_REPLY", "no").strip().lower() in (
+            "yes",
+            "true",
+            "1",
+            "on",
+        ) and self.speaker is not None:
+            self._emit_state("speaking")
+            self.speaker.speak("Speaker not recognized.")
+        return False
+
     def _capture_followup_with_audio(self) -> tuple[str | None, np.ndarray | None]:
         audio = self._record_utterance(idle_timeout=self.followup_window_sec)
         if audio is None:
             return None, None
         text = self.transcriber.transcribe(audio).strip()
         if not text:
+            return None, None
+        if not self._verify_speaker(audio, context="followup"):
             return None, None
         woke, remainder = extract_wake_command(text)
         if woke:
@@ -331,6 +366,8 @@ class WakeListener:
                 continue
             woke, remainder = extract_wake_command(text)
             if not woke:
+                continue
+            if not self._verify_speaker(audio, context="wake"):
                 continue
             self._beep_if_enabled()
             if remainder:
