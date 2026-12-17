@@ -8,11 +8,27 @@ import pytest
 import maya.voice.speaker as speaker_mod
 from maya.voice.speaker import (
     DEFAULT_SPEAKER_MODEL,
+    PREPROCESS_VERSION,
     SpeakerVerifier,
+    VerificationResult,
+    _ENROLL_PROMPTS,
+    extract_speech_audio,
     l2_normalize,
     load_active_speaker_verifier,
     main as speaker_main,
+    normalize_speech,
+    parse_speaker_args,
 )
+
+
+def _tone(freq: float = 220.0, sec: float = 0.8, amp: float = 0.15, sr: int = 16000) -> np.ndarray:
+    t = np.arange(int(sec * sr), dtype=np.float32) / float(sr)
+    return (amp * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
+
+
+def _zero_crossings(samples) -> int:
+    arr = np.asarray(samples, dtype=np.float32)
+    return int(np.sum((arr[:-1] <= 0) & (arr[1:] > 0)))
 
 
 def _fake_extractor_factory(vec_fn):
@@ -49,13 +65,13 @@ def test_l2_normalize_and_extract_embedding_rejects_short_clips(tmp_path):
         l2_normalize(np.zeros(4, dtype=np.float32))
 
     extractor, calls = _fake_extractor_factory(lambda _s: [2.0, 0.0, 0.0, 0.0])
-    verifier = SpeakerVerifier(speaker_dir=tmp_path, extractor=extractor)
+    verifier = SpeakerVerifier(speaker_dir=tmp_path, extractor=extractor, vad="energy")
 
     assert verifier.extract_embedding(np.array([], dtype=np.float32)) is None
-    assert verifier.extract_embedding(np.ones(1600, dtype=np.float32)) is None  # 0.1s < 0.4s
+    assert verifier.extract_embedding(_tone(sec=0.1)) is None  # 0.1s < 0.35s
     assert calls == []
 
-    emb = verifier.extract_embedding(np.ones(8000, dtype=np.float32), sample_rate=16000)
+    emb = verifier.extract_embedding(_tone(sec=0.5), sample_rate=16000)
     assert emb is not None
     assert emb.dtype == np.float32
     assert np.allclose(emb, [1.0, 0.0, 0.0, 0.0])
@@ -108,36 +124,40 @@ def test_ensure_model_atomic_download_and_cache_reuse(monkeypatch, tmp_path):
 
 
 def test_enroll_and_verify_owner_vs_impostor_and_model_mismatch(tmp_path):
-    # Signal mean > 0 -> owner embedding [1, 0, 0]; negative -> impostor [0, 1, 0]
+    # Low-frequency AC tone (200 Hz -> few zero-crossings) = owner [1, 0, 0];
+    # High-frequency AC tone (800 Hz -> many zero-crossings) = impostor [0, 1, 0].
     def _vec(samples):
-        return [3.0, 0.0, 0.0] if sum(samples) >= 0 else [0.0, 5.0, 0.0]
+        return [3.0, 0.0, 0.0] if _zero_crossings(samples) < 250 else [0.0, 5.0, 0.0]
 
     extractor, _ = _fake_extractor_factory(_vec)
-    verifier = SpeakerVerifier(speaker_dir=tmp_path, threshold=0.60, extractor=extractor)
+    verifier = SpeakerVerifier(
+        speaker_dir=tmp_path, threshold=0.60, extractor=extractor, vad="energy"
+    )
 
-    owner_clips = [np.ones(16000, dtype=np.float32) * (i + 1) * 0.1 for i in range(4)]
+    owner_clips = [_tone(freq=180.0 + i * 5.0, sec=0.8, amp=0.05 + i * 0.03) for i in range(4)]
     summary = verifier.enroll(owner_clips)
     assert summary["sample_count"] == 4
     assert summary["mean_intra_cosine"] == pytest.approx(1.0, abs=1e-4)
     assert verifier.profile_path.exists()
 
     saved = json.loads(verifier.profile_path.read_text(encoding="utf-8"))
+    assert saved["preprocess_version"] == PREPROCESS_VERSION == 2
     assert saved["model_name"] == DEFAULT_SPEAKER_MODEL
     assert len(saved["embeddings"]) == 4
     assert np.allclose(saved["centroid"], [1.0, 0.0, 0.0])
 
-    # Owner accepted
-    ok_owner, score_owner = verifier.verify(np.ones(16000, dtype=np.float32) * 0.25)
+    # Owner accepted (even at quieter amplitude)
+    ok_owner, score_owner = verifier.verify(_tone(freq=190.0, sec=0.8, amp=0.02))
     assert ok_owner is True
     assert score_owner >= 0.99
 
     # Impostor rejected
-    ok_imp, score_imp = verifier.verify(-np.ones(16000, dtype=np.float32) * 0.25)
+    ok_imp, score_imp = verifier.verify(_tone(freq=900.0, sec=0.8, amp=0.15))
     assert ok_imp is False
     assert score_imp == pytest.approx(0.0, abs=1e-4)
 
     # Short clip safely rejected
-    ok_short, score_short = verifier.verify(np.ones(1000, dtype=np.float32))
+    ok_short, score_short = verifier.verify(_tone(sec=0.15))
     assert (ok_short, score_short) == (False, 0.0)
 
     # Model mismatch warns & rejects cleanly
@@ -145,8 +165,9 @@ def test_enroll_and_verify_owner_vs_impostor_and_model_mismatch(tmp_path):
         speaker_dir=tmp_path,
         model_name="nemo_en_speakerverification_speakernet.onnx",
         extractor=extractor,
+        vad="energy",
     )
-    ok_mismatch, score_mismatch = other_verifier.verify(np.ones(16000, dtype=np.float32))
+    ok_mismatch, score_mismatch = other_verifier.verify(_tone(freq=190.0, sec=0.8))
     assert (ok_mismatch, score_mismatch) == (False, 0.0)
 
 
@@ -275,4 +296,162 @@ async def test_voice_pipeline_rejects_impostor_zero_quota_and_keeps_confirm_for_
     assert router_calls == ["delete C:/tmp/secret.txt"]
     assert ask_calls == ["delete C:/tmp/secret.txt"]
     assert confirm_calls == [("delete_file", {"path": "C:/tmp/secret.txt"})]
+
+
+def test_extract_speech_audio_strips_silence_and_normalize_speech_scales_quiet_audio():
+    class FakeSilero:
+        def __init__(self):
+            self.resets = 0
+
+        def reset_states(self):
+            self.resets += 1
+
+        def predict(self, pcm, frame_size=480):
+            rms = float(np.sqrt(np.mean(np.square(pcm.astype(np.float32) / 32767.0))))
+            return 0.9 if rms > 0.03 else 0.05
+
+    silence_lead = np.zeros(8000, dtype=np.float32)
+    voiced = _tone(freq=220.0, sec=0.6, amp=0.12)
+    silence_trail = np.zeros(14400, dtype=np.float32)
+    raw = np.concatenate([silence_lead, voiced, silence_trail])
+
+    vad = FakeSilero()
+    trimmed = extract_speech_audio(raw, sample_rate=16000, vad=vad, pad_ms=32)
+    assert vad.resets == 1
+    assert trimmed.dtype == np.float32
+    assert voiced.size <= trimmed.size <= voiced.size + int(16000 * 0.12)
+
+    # DC offset removal + RMS normalization + spike peak limiting
+    quiet_clean = _tone(freq=220.0, sec=0.6, amp=0.015) + 0.05
+    normed_clean = normalize_speech(quiet_clean, target_rms=0.08)
+    assert abs(float(np.mean(normed_clean))) < 1e-4
+    assert float(np.sqrt(np.mean(np.square(normed_clean)))) == pytest.approx(0.08, abs=1e-4)
+
+    quiet_spike = quiet_clean.copy()
+    quiet_spike[100] = 0.40
+    normed_spike = normalize_speech(quiet_spike, target_rms=0.08)
+    assert float(np.max(np.abs(normed_spike))) <= 0.98 + 1e-5
+
+
+def test_padded_clip_matches_unpadded_preprocessing_and_verification(tmp_path):
+    def _vec(samples):
+        arr = np.asarray(samples, dtype=np.float32)
+        zc = _zero_crossings(arr)
+        rms = float(np.sqrt(np.mean(np.square(arr))))
+        return [rms * 10.0, float(zc) / 100.0, 1.0]
+
+    extractor, calls = _fake_extractor_factory(_vec)
+    verifier = SpeakerVerifier(
+        speaker_dir=tmp_path, threshold=0.60, extractor=extractor, vad="energy"
+    )
+    speech = _tone(freq=210.0, sec=0.8, amp=0.10)
+    verifier.enroll([speech])
+
+    padded = np.concatenate(
+        [np.zeros(8000, dtype=np.float32), speech, np.zeros(16000, dtype=np.float32)]
+    )
+    res_unpadded = verifier.verify_detailed(speech)
+    res_padded = verifier.verify_detailed(padded)
+
+    assert isinstance(res_padded, VerificationResult)
+    assert res_unpadded.accepted is True
+    assert res_padded.accepted is True
+    assert res_padded.raw_sec == pytest.approx(2.3, abs=0.02)
+    assert res_padded.speech_sec == pytest.approx(res_unpadded.speech_sec, abs=0.12)
+    assert abs(res_padded.score - res_unpadded.score) < 0.01
+    # Both extracted embeddings came from ~0.8s active speech, not 2.3s padded audio
+    assert len(calls[-1][0][0][1]) <= int(16000 * 0.95)
+
+
+def test_verify_detailed_short_active_speech_and_legacy_v1_profile_warning(
+    tmp_path, caplog
+):
+    extractor, _ = _fake_extractor_factory(lambda _s: [1.0, 0.0, 0.0])
+    verifier = SpeakerVerifier(
+        speaker_dir=tmp_path, threshold=0.55, extractor=extractor, vad="energy"
+    )
+
+    legacy_profile = {
+        "version": 1,
+        "model_name": DEFAULT_SPEAKER_MODEL,
+        "sample_count": 6,
+        "mean_intra_cosine": 0.90,
+        "created_at": "2026-12-17T00:00:00+00:00",
+        "centroid": [1.0, 0.0, 0.0],
+        "embeddings": [[1.0, 0.0, 0.0]],
+    }
+    verifier.speaker_dir.mkdir(parents=True, exist_ok=True)
+    verifier.profile_path.write_text(json.dumps(legacy_profile), encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="maya"):
+        loaded = verifier.load_profile()
+    assert loaded is not None
+    assert "preprocess_version" in caplog.text or "re-enroll" in caplog.text.lower()
+    assert "speaker --enroll" in caplog.text
+
+    # 2.0s raw silence + only 0.2s active speech -> must reject on speech_sec < 0.35
+    short_padded = np.concatenate(
+        [np.zeros(16000, dtype=np.float32), _tone(sec=0.2, amp=0.15), np.zeros(16000, dtype=np.float32)]
+    )
+    res = verifier.verify_detailed(short_padded)
+    assert res.accepted is False
+    assert res.reason == "too_short"
+    assert res.raw_sec >= 2.0
+    assert res.speech_sec < 0.35
+
+
+def test_enroll_defaults_to_8_prompts_and_cli_prints_diagnostics(
+    monkeypatch, tmp_path, capsys
+):
+    assert parse_speaker_args(["--enroll"]).samples == 8
+    assert len(_ENROLL_PROMPTS) == 8
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    clips = [
+        _tone(sec=0.15, amp=0.1),  # too short active speech -> re-prompt
+        np.concatenate([np.zeros(8000, dtype=np.float32), _tone(freq=200.0, sec=0.7, amp=0.12)]),
+        np.concatenate([np.zeros(8000, dtype=np.float32), _tone(freq=210.0, sec=0.6, amp=0.06)]),
+        _tone(freq=195.0, sec=0.8, amp=0.10),
+        _tone(freq=900.0, sec=0.7, amp=0.10),
+    ]
+
+    class FakeVAD:
+        def __init__(self, *a, **kw):
+            pass
+
+        def record_utterance(self, idle_timeout=None):
+            return clips.pop(0)
+
+    monkeypatch.setattr("maya.voice.listener.VADRecorder", FakeVAD)
+    monkeypatch.setattr("maya.voice.listener.get_silero_vad", lambda: None)
+    monkeypatch.setattr(
+        speaker_mod.SpeakerVerifier,
+        "load_extractor",
+        lambda self: _fake_extractor_factory(
+            lambda s: [1.0, 0.0] if _zero_crossings(s) < 250 else [0.0, 1.0]
+        )[0],
+    )
+    monkeypatch.setattr(
+        speaker_mod.SpeakerVerifier,
+        "verify_detailed",
+        lambda self, audio, sample_rate=16000: (
+            VerificationResult(True, 0.88, 0.86, 0.92, 0.80, 0.80, 0.10, "accepted")
+            if _zero_crossings(audio) < 250
+            else VerificationResult(False, 0.12, 0.10, 0.15, 0.70, 0.70, 0.10, "below_threshold")
+        ),
+    )
+
+    assert speaker_main(["--enroll", "--samples", "2"]) == 0
+    enroll_out = capsys.readouterr().out
+    assert "raw=" in enroll_out and "speech=" in enroll_out
+
+    assert speaker_main(["--verify-test", "--trials", "2"]) == 0
+    verify_out = capsys.readouterr().out
+    assert "ACCEPTED" in verify_out and "REJECTED" in verify_out
+    assert "centroid=" in verify_out
+    assert "max_sample=" in verify_out
+    assert "raw_sec=" in verify_out
+    assert "speech_sec=" in verify_out
+    assert "median=" in verify_out.lower()
+
 

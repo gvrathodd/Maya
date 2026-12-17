@@ -9,6 +9,7 @@ import pytest
 from fastmcp import Client
 from openai import (
     APIConnectionError,
+    APIStatusError,
     APITimeoutError,
     InternalServerError,
     RateLimitError,
@@ -83,7 +84,11 @@ async def test_offline_falls_back():
     assert reply == "Hello."
 
 
-def test_make_client_reuses_clients():
+def test_make_client_reuses_clients(monkeypatch):
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.delenv("OLLAMA_MODEL", raising=False)
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+
     g1, g_model_1 = make_client("gemini")
     g2, g_model_2 = make_client("gemini")
     q1, q_model_1 = make_client("qwen")
@@ -94,10 +99,20 @@ def test_make_client_reuses_clients():
     assert g1.timeout == 20.0
     assert g1.max_retries == 1
     assert q1 is q2
-    assert q_model_1 == q_model_2 == "qwen"
-    assert q1.timeout == 20.0
+    assert q_model_1 == q_model_2 == "qwen2.5:3b"
+    assert str(q1.base_url).rstrip("/") == "http://127.0.0.1:11434/v1"
+    assert q1.api_key == "ollama"
+    assert q1.timeout == 45.0
     assert q1.max_retries == 1
     assert g1 is not q1
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11435/v1")
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen2.5:7b")
+    monkeypatch.setenv("OLLAMA_API_KEY", "custom-key")
+    q3, q_model_3 = make_client("qwen")
+    assert q_model_3 == "qwen2.5:7b"
+    assert str(q3.base_url).rstrip("/") == "http://127.0.0.1:11435/v1"
+    assert q3.api_key == "custom-key"
 
 
 @pytest.mark.parametrize(
@@ -115,6 +130,13 @@ def test_make_client_reuses_clients():
             response=httpx2.Response(500, request=httpx2.Request("POST", "http://x")),
             body=None,
         ),
+        lambda: APIStatusError(
+            "bad gateway",
+            response=httpx2.Response(502, request=httpx2.Request("POST", "http://x")),
+            body=None,
+        ),
+        lambda: httpx2.ConnectError("network unreachable"),
+        lambda: OSError("DNS lookup failed"),
     ],
 )
 async def test_fallback_on_retriable_errors(exc_factory):
@@ -259,10 +281,11 @@ async def test_fast_command_appends_to_history(monkeypatch):
             "Hey, Maya, battery status", history, mcp, lambda *a: False
         )
     assert reply == "77%, charging"
-    assert history == [
-        {"role": "user", "content": "Hey, Maya, battery status"},
-        {"role": "assistant", "content": "77%, charging"},
-    ]
+    assert len(history) == 2
+    assert history[0] == {"role": "user", "content": "Hey, Maya, battery status"}
+    assert "77%, charging" in history[1]["content"]
+    assert "battery_status" in history[1]["content"]
+    assert "executed via local FAST tool" in history[1]["content"]
 
 
 async def test_main_uses_to_thread_for_input(monkeypatch):
@@ -548,3 +571,100 @@ async def test_ask_with_audio_wav_b64_sends_to_gemini_only_and_not_history():
     assert qwen_user["role"] == "user"
     assert isinstance(qwen_user["content"], str)
     assert "ZmFrZXdhdg==" not in qwen_user["content"]
+
+
+async def test_fallback_when_both_gemini_and_ollama_unreachable_returns_clean_message():
+    gemini_down = APIConnectionError(request=httpx2.Request("POST", "https://gemini.invalid"))
+    ollama_down = APIConnectionError(request=httpx2.Request("POST", "http://127.0.0.1:11434/v1"))
+    calls_log = []
+    history = []
+    async with Client(hub) as mcp:
+        reply = await ask(
+            "explain quantum tunneling",
+            history,
+            mcp,
+            lambda *a: False,
+            fake(gemini_down, ollama_down, calls_log=calls_log),
+        )
+    assert [name for name, _ in calls_log] == ["gemini", "qwen"]
+    assert "offline" in reply.lower()
+    assert "qwen" in reply.lower()
+    assert history[-1] == {"role": "assistant", "content": reply}
+
+
+async def test_hallucinated_action_with_zero_tools_retries_and_executes_tool(monkeypatch):
+    calls_log = []
+    # Call through MCP with mocked AudioUtilities/COM so real set_volume tool runs cleanly
+    fake_vol_ctrl = MagicMock()
+    fake_device = SimpleNamespace(EndpointVolume=fake_vol_ctrl)
+    monkeypatch.setattr("maya.skills.system.comtypes.CoInitialize", lambda: None)
+    monkeypatch.setattr("maya.skills.system.comtypes.CoUninitialize", lambda: None)
+    monkeypatch.setattr("maya.skills.system.AudioUtilities.GetSpeakers", lambda: fake_device)
+
+    fake_tool_call = completion(
+        tool_calls=[
+            {
+                "id": "call-vol-73",
+                "type": "function",
+                "function": {"name": "set_volume", "arguments": '{"level": 73}'},
+            }
+        ]
+    )
+    hallucinated = completion(content="I've adjusted the volume to 73%.")
+
+    history = []
+    async with Client(hub) as mcp:
+        reply = await ask(
+            "I said 73.",
+            history,
+            mcp,
+            lambda *a: False,
+            fake(hallucinated, fake_tool_call, calls_log=calls_log),
+        )
+
+    assert len(calls_log) == 2
+    assert "without calling any tool" in calls_log[1][1]["messages"][-1]["content"].lower()
+    fake_vol_ctrl.SetMasterVolumeLevelScalar.assert_called_once_with(0.73, None)
+    assert "73%" in reply
+    # Clean final history should not retain the rejected hallucination/correction pair
+    assert all("without calling any tool" not in str(m) for m in history)
+
+
+async def test_repeated_hallucination_with_zero_tools_returns_honest_failure(caplog):
+    import logging
+
+    calls_log = []
+    h1 = completion(content="I've adjusted the volume to 73%.")
+    h2 = completion(content="Volume set to 73%.")
+    history = []
+    async with Client(hub) as mcp:
+        with caplog.at_level(logging.WARNING, logger="maya"):
+            reply = await ask(
+                "I said 73.",
+                history,
+                mcp,
+                lambda *a: False,
+                fake(h1, h2, calls_log=calls_log),
+            )
+
+    assert len(calls_log) == 2
+    assert "73%" not in reply
+    assert "didn't actually run a command" in reply.lower()
+    assert "0 tool calls" in caplog.text
+
+
+async def test_conversational_zero_tool_reply_passes_through_without_retry():
+    calls_log = []
+    factual = completion(content="Gravity is the attraction between masses.")
+    async with Client(hub) as mcp:
+        reply = await ask(
+            "What is gravity?",
+            [],
+            mcp,
+            lambda *a: False,
+            fake(factual, calls_log=calls_log),
+        )
+
+    assert reply == "Gravity is the attraction between masses."
+    assert len(calls_log) == 1
+

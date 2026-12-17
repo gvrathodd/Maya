@@ -38,6 +38,20 @@ def _wake_beep() -> None:
         pass
 
 
+_SILERO_LOCK = threading.Lock()
+_SHARED_SILERO_VAD = None
+
+
+def get_silero_vad():
+    """Lazily initialize and share a single Silero ONNX VAD instance across modules."""
+    global _SHARED_SILERO_VAD
+    if _SHARED_SILERO_VAD is None:
+        with _SILERO_LOCK:
+            if _SHARED_SILERO_VAD is None:
+                _SHARED_SILERO_VAD = openwakeword.VAD()
+    return _SHARED_SILERO_VAD
+
+
 class _SileroDetector:
     """Lazy Silero ONNX VAD + RMS floor detector."""
 
@@ -55,7 +69,7 @@ class _SileroDetector:
         if rms < self.min_rms:
             return False
         if self._vad is None:
-            self._vad = openwakeword.VAD()
+            self._vad = get_silero_vad()
         pcm = np.clip(frame * 32767.0, -32768, 32767).astype(np.int16)
         return float(self._vad.predict(pcm, frame_size=len(pcm))) >= self.threshold
 
@@ -284,13 +298,32 @@ class WakeListener:
     def _verify_speaker(self, audio: np.ndarray | None, context: str) -> bool:
         if self.speaker_verifier is None:
             return True
-        allowed, score = self.speaker_verifier.verify(audio)
+        if hasattr(self.speaker_verifier, "verify_detailed"):
+            result = self.speaker_verifier.verify_detailed(audio)
+            allowed, score = bool(result.accepted), float(result.score)
+        else:
+            result = None
+            allowed, score = self.speaker_verifier.verify(audio)
         if allowed:
             return True
         threshold = float(getattr(self.speaker_verifier, "threshold", 0.0))
         if self.stats is not None:
             self.stats.record_rejected_speaker(
-                score=score, threshold=threshold, context=context
+                score=score, threshold=threshold, context=context, result=result
+            )
+        elif result is not None:
+            logging.getLogger("maya").warning(
+                "Rejected unverified speaker (%s): cosine=%.3f < threshold=%.2f "
+                "(centroid=%.3f, max=%.3f, raw=%.2fs, speech=%.2fs, rms=%.3f, reason=%s)",
+                context,
+                score,
+                threshold,
+                result.centroid_score,
+                result.max_sample_score,
+                result.raw_sec,
+                result.speech_sec,
+                result.rms,
+                result.reason,
             )
         else:
             logging.getLogger("maya").warning(

@@ -317,3 +317,73 @@ def test_wake_listener_speaker_verifier_gates_wake_and_followup_silently(monkeyp
     assert stats.rejected_speaker_count == 3
     assert spoken == []
 
+
+def test_wake_listener_passes_full_audio_to_stt_and_logs_detailed_rejection(
+    monkeypatch, caplog
+):
+    import logging
+    from maya.runtime import SessionStats
+    from maya.voice.speaker import VerificationResult
+
+    monkeypatch.setenv("WAKE_ENGINE", "vad_whisper")
+    monkeypatch.setenv("MAYA_BEEP", "no")
+    monkeypatch.setenv("SPEAKER_REJECT_REPLY", "no")
+
+    imp_clip = np.full(33600, -0.05, dtype=np.float32)  # 2.1s
+    owner_clip = np.full(32000, 0.08, dtype=np.float32)  # 2.0s
+    clips = [imp_clip, owner_clip]
+    transcripts = ["Hey Maya, pause", "Hey Maya, play Raat Bhar"]
+    stt_lengths = []
+
+    def _transcribe(audio):
+        stt_lengths.append(audio.size)
+        return transcripts.pop(0)
+
+    class DetailedVerifier:
+        threshold = 0.55
+
+        def verify_detailed(self, audio):
+            if float(np.mean(audio)) < 0:
+                return VerificationResult(
+                    accepted=False,
+                    score=0.416,
+                    centroid_score=0.398,
+                    max_sample_score=0.458,
+                    raw_sec=2.10,
+                    speech_sec=0.68,
+                    rms=0.042,
+                    reason="below_threshold",
+                )
+            return VerificationResult(
+                accepted=True,
+                score=0.84,
+                centroid_score=0.82,
+                max_sample_score=0.89,
+                raw_sec=2.00,
+                speech_sec=0.95,
+                rms=0.075,
+                reason="accepted",
+            )
+
+    stats = SessionStats()
+    listener = WakeListener(
+        vad=SimpleNamespace(record_utterance=lambda idle_timeout=None: clips.pop(0)),
+        transcriber=SimpleNamespace(transcribe=_transcribe),
+        speaker_verifier=DetailedVerifier(),
+        stats=stats,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="maya"):
+        cmd, returned_audio = listener.listen_for_command_with_audio(in_followup=False)
+
+    assert cmd == "play Raat Bhar"
+    # Critical: STT and caller/Gemini still receive full unstripped clips.
+    assert stt_lengths == [33600, 32000]
+    assert returned_audio is owner_clip
+    assert "0.416" in caplog.text
+    assert "raw=2.10s" in caplog.text
+    assert "speech=0.68s" in caplog.text
+    assert "rms=0.042" in caplog.text
+    assert "reason=below_threshold" in caplog.text
+
+

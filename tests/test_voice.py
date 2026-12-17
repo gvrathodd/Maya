@@ -152,6 +152,27 @@ def test_transcriber_defaults_and_language_prompt_env_overrides(monkeypatch):
     assert transcribe_calls[2]["hotwords"] == "Pasoori, Raat Bhar, Arijit Singh"
 
 
+def test_transcriber_retries_local_files_only_when_offline(monkeypatch):
+    monkeypatch.setenv("WHISPER_MODEL", "small.en")
+    init_calls = []
+
+    class FakeModel:
+        def __init__(self, model_name, **kwargs):
+            init_calls.append((model_name, kwargs))
+            if not kwargs.get("local_files_only"):
+                raise OSError("HuggingFace Hub unreachable offline")
+
+        def transcribe(self, audio, **kwargs):
+            return [SimpleNamespace(text="battery status")], None
+
+    monkeypatch.setattr("maya.voice.stt.WhisperModel", FakeModel)
+    stt = Transcriber()
+    assert stt.transcribe(np.ones(8000, dtype=np.float32)) == "battery status"
+    assert len(init_calls) == 2
+    assert init_calls[0][1].get("local_files_only") is None
+    assert init_calls[1][1]["local_files_only"] is True
+
+
 def test_clean_for_speech_strips_markdown_and_urls():
     raw = "## Status\n**85%**, `charging`. See [Docs](https://docs.python.org) or https://example.com/a."
     cleaned = clean_for_speech(raw)
@@ -618,10 +639,10 @@ async def test_process_turn_selective_audio_and_fast_routing(monkeypatch):
     assert r_fast == "Opened zen"
     assert mcp.calls == [("open_app", {"name": "zen"})]
     assert ask_calls == []
-    assert history == [
-        {"role": "user", "content": "open zen"},
-        {"role": "assistant", "content": "Opened zen"},
-    ]
+    assert len(history) == 2
+    assert history[0] == {"role": "user", "content": "open zen"}
+    assert "Opened zen" in history[1]["content"]
+    assert "open_app" in history[1]["content"]
 
     # Non-media Gemini call omits audio in media mode
     await process_turn("write an essay on AI", history, mcp, lambda *a: False, audio=clip)

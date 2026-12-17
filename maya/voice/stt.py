@@ -57,13 +57,21 @@ class Transcriber:
         self._model: WhisperModel | None = None
 
     def load(self) -> WhisperModel:
-        """Load WhisperModel once and reuse it across turns."""
+        """Load WhisperModel once and reuse it across turns, with offline cache fallback."""
         if self._model is None:
-            self._model = WhisperModel(
-                self.model_name,
-                device=self.device,
-                compute_type=self.compute_type,
-            )
+            try:
+                self._model = WhisperModel(
+                    self.model_name,
+                    device=self.device,
+                    compute_type=self.compute_type,
+                )
+            except Exception:
+                self._model = WhisperModel(
+                    self.model_name,
+                    device=self.device,
+                    compute_type=self.compute_type,
+                    local_files_only=True,
+                )
         return self._model
 
     def transcribe(self, audio: np.ndarray) -> str:

@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 from fastmcp import Client
 
 from maya.brain import ask, trim_history
-from maya.fast_router import normalize_command, try_fast_route
+from maya.fast_router import match_fast_route, normalize_command, try_fast_route
 from maya.hub import hub
 from maya.runtime import SessionStats
 from maya.skills.notes import cancel_all_tasks
@@ -103,8 +103,15 @@ async def process_turn(
         handled, fast_reply = await try_fast_route(text, mcp)
         if handled:
             reply = fast_reply or ""
+            matched = match_fast_route(text)
+            tool_label = f"{matched[0]}({matched[1]})" if matched else "local_tool"
             history.append({"role": "user", "content": text})
-            history.append({"role": "assistant", "content": reply})
+            history.append(
+                {
+                    "role": "assistant",
+                    "content": f"[executed via local FAST tool {tool_label}: {reply}]",
+                }
+            )
         else:
             route = "Gemini"
             audio_b64 = (

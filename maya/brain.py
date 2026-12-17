@@ -1,11 +1,14 @@
 import inspect
 import json
+import logging
 import os
+import re
 from datetime import datetime
 
 from dotenv import load_dotenv
 from openai import (
     APIConnectionError,
+    APIStatusError,
     APITimeoutError,
     AsyncOpenAI,
     InternalServerError,
@@ -14,17 +17,31 @@ from openai import (
 
 load_dotenv()
 
+DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
+DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"
+DEFAULT_OLLAMA_API_KEY = "ollama"
+OFFLINE_UNAVAILABLE_REPLY = (
+    "I'm offline and local Qwen isn't running—basic commands like volume and opening apps still work."
+)
+
 PROVIDERS = {  # name: (base_url, api_key, model)
     "gemini": (
         "https://generativelanguage.googleapis.com/v1beta/openai/",
         os.getenv("GEMINI_API_KEY", "missing"),
         os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
     ),
-    "qwen": ("http://127.0.0.1:8080/v1", "local", "qwen"),  # offline fallback
+    "qwen": (
+        os.getenv("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL),
+        os.getenv("OLLAMA_API_KEY", DEFAULT_OLLAMA_API_KEY),
+        os.getenv("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL),
+    ),  # offline Ollama fallback
 }
 SYSTEM = (
     "You are Maya, a Windows 11 laptop assistant. Reply in one or two short, "
     "spoken-friendly sentences. "
+    "You CANNOT change volume, brightness, apps, media, files, or settings by text alone. "
+    "Never claim you adjusted, set, opened, closed, played, paused, muted, or created "
+    "anything unless you actually invoked a tool in this turn and saw its result. "
     "Never say an action happened unless a tool result says so. "
     "Never pretend a requested constraint succeeded if a tool returned an error "
     "or fallback—state honestly what happened. "
@@ -117,25 +134,61 @@ ACTION_TOOLS = {
     "lock_laptop",
     "create_document",
 }
+try:
+    import httpx2 as _httpx
+
+    _HTTPX_CONNECT_ERRORS: tuple[type[BaseException], ...] = (_httpx.ConnectError,)
+except ImportError:  # pragma: no cover
+    _HTTPX_CONNECT_ERRORS = ()
+
 FALLBACK_ERRORS = (
     APIConnectionError,
     RateLimitError,
     APITimeoutError,
     InternalServerError,
+    APIStatusError,
+    OSError,
+    *_HTTPX_CONNECT_ERRORS,
 )
 
-_CLIENTS: dict[str, tuple[AsyncOpenAI, str]] = {}
+_CLIENTS: dict[str, tuple[tuple[str, str, str, float], AsyncOpenAI, str]] = {}
+
+
+def _provider_spec(name: str) -> tuple[str, str, str, float]:
+    if name == "gemini":
+        return (
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            os.getenv("GEMINI_API_KEY", "missing").strip() or "missing",
+            os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+            or "gemini-3.5-flash-lite",
+            20.0,
+        )
+    if name == "qwen":
+        return (
+            os.getenv("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL).strip()
+            or DEFAULT_OLLAMA_BASE_URL,
+            os.getenv("OLLAMA_API_KEY", DEFAULT_OLLAMA_API_KEY).strip()
+            or DEFAULT_OLLAMA_API_KEY,
+            os.getenv("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip()
+            or DEFAULT_OLLAMA_MODEL,
+            45.0,
+        )
+    url, key, model = PROVIDERS[name]
+    return url, key, model, 20.0
 
 
 def make_client(name: str) -> tuple[AsyncOpenAI, str]:
     """Return a cached (AsyncOpenAI, model) pair for the named provider."""
-    if name not in _CLIENTS:
-        url, key, model = PROVIDERS[name]
+    spec = _provider_spec(name)
+    cached = _CLIENTS.get(name)
+    if cached is None or cached[0] != spec:
+        url, key, model, timeout = spec
         _CLIENTS[name] = (
-            AsyncOpenAI(base_url=url, api_key=key, timeout=20.0, max_retries=1),
+            spec,
+            AsyncOpenAI(base_url=url, api_key=key, timeout=timeout, max_retries=1),
             model,
         )
-    return _CLIENTS[name]
+    return _CLIENTS[name][1], _CLIENTS[name][2]
 
 
 def trim_history(history: list[dict], max_turns: int | None = None) -> list[dict]:
@@ -243,6 +296,53 @@ async def run_tool(call, mcp, confirm) -> str:
     return tool_content
 
 
+_HALLUCINATION_RETRY_PROMPT = (
+    "You claimed to perform an action without calling any tool, so nothing changed "
+    "on the computer. Call the appropriate tool now to perform the user's request, "
+    "or honestly tell the user you could not do it."
+)
+ZERO_TOOL_FALLBACK_REPLY = (
+    "I didn't actually run a command for that—could you repeat what you'd like me to change?"
+)
+
+_ACTION_CLAIM_PATTERNS = (
+    re.compile(
+        r"\b(?:i(?:'ve|\s+have|\s+just)?)\s+(?:just\s+)?"
+        r"(?:adjusted|set|changed|lowered|raised|increased|decreased|turned\s+(?:up|down)|"
+        r"muted|unmuted|opened|launched|started|closed|killed|minimized|maximized|"
+        r"restored|focused|switched\s+to|paused|resumed|played|skipped|deleted|"
+        r"removed|overwritten|created|saved|scheduled|locked|copied|taken)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:volume|brightness|alarm|timer|reminder|playback|audio|speaker|"
+        r"microphone|screen|laptop|document|file)\s+"
+        r"(?:has\s+been\s+|is\s+now\s+|was\s+)?(?:adjusted|set|changed|lowered|"
+        r"raised|muted|unmuted|paused|resumed|locked|created|deleted|scheduled)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:volume|brightness)\s+is\s+now\s+(?:at\s+)?\d+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:done[,!.\s]+|sure[,!.\s]+|okay[,!.\s]+)?"
+        r"(?:adjusted|set|lowered|raised|muted|unmuted|opened|closed|minimized|"
+        r"maximized|paused|resumed|locked)\s+(?:the\s+|your\s+)?"
+        r"(?:volume|brightness|zen|brave|chrome|edge|spotify|youtube|laptop|"
+        r"screen|playback|music|audio|window)\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _claims_action_without_tools(reply: str) -> bool:
+    text = (reply or "").strip()
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in _ACTION_CLAIM_PATTERNS)
+
+
 async def ask(
     text,
     history,
@@ -269,7 +369,18 @@ async def ask(
     provider = "gemini"
     llm, model = client(provider)
     system_prompt = _build_system_prompt()
-    for step in range(5):
+    tools_executed = 0
+    tool_steps = 0
+    retried_hallucination = False
+    hallucination_idx: int | None = None
+
+    def _cleanup_hallucination_retry() -> None:
+        if hallucination_idx is not None and len(history) >= hallucination_idx + 2:
+            del history[hallucination_idx : hallucination_idx + 2]
+
+    for step in range(7):
+        if tool_steps >= 5:
+            break
         plain_messages = [{"role": "system", "content": system_prompt}, *history]
         if provider == "gemini" and audio_wav_b64 and step == 0:
             messages = [*plain_messages[:-1], _build_audio_user_message(text, audio_wav_b64)]
@@ -282,19 +393,47 @@ async def ask(
             resp = await llm.chat.completions.create(model=model, **request)
         except FALLBACK_ERRORS:
             if step or provider == "qwen":  # never switch models halfway through an action
-                raise
+                history.append({"role": "assistant", "content": OFFLINE_UNAVAILABLE_REPLY})
+                return OFFLINE_UNAVAILABLE_REPLY
             provider = "qwen"
             llm, model = client(provider)
             qwen_request = dict(messages=_strip_extra_content(plain_messages), tools=tools)
-            resp = await llm.chat.completions.create(model=model, **qwen_request)
+            try:
+                resp = await llm.chat.completions.create(model=model, **qwen_request)
+            except FALLBACK_ERRORS:
+                history.append({"role": "assistant", "content": OFFLINE_UNAVAILABLE_REPLY})
+                return OFFLINE_UNAVAILABLE_REPLY
         msg = resp.choices[0].message
         # Keep the whole message: Gemini needs its thought signature sent back.
         history.append(msg.model_dump(exclude_none=True))
         if not msg.tool_calls:
-            return msg.content or ""
+            reply = msg.content or ""
+            if tools_executed == 0 and _claims_action_without_tools(reply):
+                if not retried_hallucination:
+                    retried_hallucination = True
+                    hallucination_idx = len(history) - 1
+                    history.append(
+                        {"role": "user", "content": _HALLUCINATION_RETRY_PROMPT}
+                    )
+                    continue
+                logging.getLogger("maya").warning(
+                    "Model claimed an action with 0 tool calls after retry: %r",
+                    reply,
+                )
+                if hallucination_idx is not None:
+                    del history[hallucination_idx:]
+                history.append(
+                    {"role": "assistant", "content": ZERO_TOOL_FALLBACK_REPLY}
+                )
+                return ZERO_TOOL_FALLBACK_REPLY
+            if retried_hallucination:
+                _cleanup_hallucination_retry()
+            return reply
+        tool_steps += 1
         results = []
         for call in msg.tool_calls:
             tool_content, clean_reply, is_error = await _execute_tool(call, mcp, confirm)
+            tools_executed += 1
             history.append(
                 {
                     "role": "tool",
@@ -307,5 +446,7 @@ async def ask(
             tool_name, clean_reply, is_error = results[0]
             if tool_name in ACTION_TOOLS and not is_error and clean_reply:
                 history.append({"role": "assistant", "content": clean_reply})
+                if retried_hallucination:
+                    _cleanup_hallucination_retry()
                 return clean_reply
     return "I stopped after five steps."

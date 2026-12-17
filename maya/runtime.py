@@ -136,19 +136,38 @@ class SessionStats:
         threshold: float,
         context: str = "wake",
         logger: logging.Logger | None = None,
+        *,
+        result=None,
     ) -> None:
         with self._lock:
             self.rejected_speaker_count += 1
             rejected_total = self.rejected_speaker_count
 
         target_logger = logger or logging.getLogger("maya")
-        target_logger.warning(
-            "Rejected unverified speaker (%s): cosine=%.3f < threshold=%.2f rejected_total=%d",
-            context,
-            score,
-            threshold,
-            rejected_total,
-        )
+        if result is not None:
+            target_logger.warning(
+                "Rejected unverified speaker (%s): cosine=%.3f < threshold=%.2f "
+                "(centroid=%.3f, max=%.3f, raw=%.2fs, speech=%.2fs, rms=%.3f, reason=%s) "
+                "rejected_total=%d",
+                context,
+                score,
+                threshold,
+                getattr(result, "centroid_score", 0.0),
+                getattr(result, "max_sample_score", 0.0),
+                getattr(result, "raw_sec", 0.0),
+                getattr(result, "speech_sec", 0.0),
+                getattr(result, "rms", 0.0),
+                getattr(result, "reason", "below_threshold"),
+                rejected_total,
+            )
+        else:
+            target_logger.warning(
+                "Rejected unverified speaker (%s): cosine=%.3f < threshold=%.2f rejected_total=%d",
+                context,
+                score,
+                threshold,
+                rejected_total,
+            )
 
     def record_turn(
         self,

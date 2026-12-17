@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import urllib.request
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -16,16 +17,33 @@ SPEAKER_MODEL_RELEASE_BASE = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models"
 )
 DEFAULT_SPEAKER_THRESHOLD = 0.60
-MIN_SPEECH_SECONDS = 0.4
+MIN_SPEECH_SECONDS = 0.35
+PREPROCESS_VERSION = 2
 
 _ENROLL_PROMPTS = [
-    "Normal tone: Hey Maya, what is my battery status and system usage?",
-    "Slightly louder: Hey Maya, open Brave and play Pasoori on YouTube.",
-    "Slightly quieter: Hey Maya, set volume to thirty five and pause music.",
-    "Casual command: Hey Maya, set an alarm for seven AM tomorrow morning.",
-    "Clear command: Hey Maya, find my project notes in Documents.",
-    "Natural pace: Hey Maya, lock my laptop and take a screenshot.",
+    "Wake command 1/4: Hey Maya, turn down the volume",
+    "Wake command 2/4: Hey Maya, open Brave",
+    "Wake command 3/4: Hey Maya, play Raat Bhar on Spotify",
+    "Wake command 4/4: Hey Maya, what time is it",
+    "Short follow-up 1/4: Pause",
+    "Short follow-up 2/4: Volume down",
+    "Short follow-up 3/4: Next song",
+    "Short follow-up 4/4: Minimize it",
 ]
+
+
+@dataclass
+class VerificationResult:
+    """Detailed speaker verification verdict and signal diagnostics."""
+
+    accepted: bool
+    score: float
+    centroid_score: float
+    max_sample_score: float
+    raw_sec: float
+    speech_sec: float
+    rms: float
+    reason: str
 
 
 def get_speaker_dir() -> Path:
@@ -44,6 +62,133 @@ def l2_normalize(vec: np.ndarray) -> np.ndarray:
     return (arr / norm).astype(np.float32)
 
 
+def _energy_active_mask(
+    frames: list[np.ndarray], min_rms: float = 0.012
+) -> list[bool]:
+    rms_vals = [float(np.sqrt(np.mean(np.square(f)))) for f in frames]
+    peak_rms = max(rms_vals, default=0.0)
+    gate = max(min_rms, peak_rms * 0.15)
+    return [r >= gate for r in rms_vals]
+
+
+def extract_speech_audio(
+    audio: np.ndarray | None,
+    sample_rate: int = 16000,
+    vad=None,
+    pad_ms: int = 32,
+) -> np.ndarray:
+    """Strip DC offset and leading/trailing silence, retaining voiced frames + pad_ms."""
+    if audio is None or sample_rate <= 0:
+        return np.array([], dtype=np.float32)
+    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return np.array([], dtype=np.float32)
+
+    centered = (arr - float(np.mean(arr))).astype(np.float32)
+    frame_samples = max(160, round(sample_rate * 0.030))  # 480 samples (30 ms @ 16 kHz)
+    n_samples = centered.size
+
+    frames: list[np.ndarray] = []
+    spans: list[tuple[int, int]] = []
+    for start in range(0, n_samples, frame_samples):
+        end = min(start + frame_samples, n_samples)
+        chunk = centered[start:end]
+        if chunk.size < frame_samples:
+            padded = np.zeros(frame_samples, dtype=np.float32)
+            padded[: chunk.size] = chunk
+            frames.append(padded)
+        else:
+            frames.append(chunk)
+        spans.append((start, end))
+
+    if vad == "energy":
+        active_flags = _energy_active_mask(frames)
+    elif callable(vad):
+        active_flags = [bool(vad(f)) for f in frames]
+    else:
+        detector = vad
+        if detector is None:
+            try:
+                from maya.voice.listener import get_silero_vad
+
+                detector = get_silero_vad()
+            except Exception:
+                detector = None
+
+        if detector is not None and hasattr(detector, "predict"):
+            if hasattr(detector, "reset_states"):
+                detector.reset_states()
+            active_flags = []
+            for frame in frames:
+                rms = float(np.sqrt(np.mean(np.square(frame))))
+                if rms < 0.008:
+                    active_flags.append(False)
+                    continue
+                pcm = np.clip(frame * 32767.0, -32768, 32767).astype(np.int16)
+                active_flags.append(
+                    float(detector.predict(pcm, frame_size=len(pcm))) >= 0.45
+                )
+        else:
+            active_flags = _energy_active_mask(frames)
+
+    if not any(active_flags):
+        return np.array([], dtype=np.float32)
+
+    pad_samples = max(0, int(round(sample_rate * pad_ms / 1000.0)))
+    mask = np.zeros(n_samples, dtype=bool)
+    for is_active, (start, end) in zip(active_flags, spans):
+        if is_active:
+            mask[max(0, start - pad_samples) : min(n_samples, end + pad_samples)] = True
+
+    return centered[mask].astype(np.float32)
+
+
+def normalize_speech(
+    audio: np.ndarray | None,
+    target_rms: float = 0.08,
+) -> np.ndarray:
+    """Remove DC offset and scale active speech to target_rms with <= 0.98 peak cap."""
+    if audio is None:
+        return np.array([], dtype=np.float32)
+    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return np.array([], dtype=np.float32)
+
+    centered = (arr - float(np.mean(arr))).astype(np.float32)
+    rms = float(np.sqrt(np.mean(np.square(centered))))
+    if rms <= 1e-8:
+        return centered
+    scaled = centered * (float(target_rms) / rms)
+    peak = float(np.max(np.abs(scaled)))
+    if peak > 0.98:
+        scaled = scaled * (0.98 / peak)
+    return scaled.astype(np.float32)
+
+
+def preprocess_speech(
+    audio: np.ndarray | None,
+    sample_rate: int = 16000,
+    vad=None,
+) -> tuple[np.ndarray, float, float, float]:
+    """Return (normalized_speech, raw_sec, speech_sec, pre_norm_rms)."""
+    if audio is None or sample_rate <= 0:
+        return np.array([], dtype=np.float32), 0.0, 0.0, 0.0
+    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    raw_sec = float(arr.size) / float(sample_rate)
+    if arr.size == 0:
+        return np.array([], dtype=np.float32), 0.0, 0.0, 0.0
+
+    speech = extract_speech_audio(arr, sample_rate=sample_rate, vad=vad)
+    speech_sec = float(speech.size) / float(sample_rate)
+    if speech.size == 0:
+        return np.array([], dtype=np.float32), raw_sec, 0.0, 0.0
+
+    centered = speech - float(np.mean(speech))
+    rms = float(np.sqrt(np.mean(np.square(centered))))
+    normalized = normalize_speech(centered)
+    return normalized, raw_sec, speech_sec, rms
+
+
 class SpeakerVerifier:
     """CPU-only sherpa-onnx speaker embedding verifier & enrollment manager."""
 
@@ -53,6 +198,7 @@ class SpeakerVerifier:
         threshold: float | None = None,
         speaker_dir: str | Path | None = None,
         extractor=None,
+        vad=None,
     ) -> None:
         env_model = os.getenv("SPEAKER_MODEL_NAME", "").strip()
         self.model_name = (model_name or env_model or DEFAULT_SPEAKER_MODEL).strip()
@@ -67,6 +213,7 @@ class SpeakerVerifier:
         self.models_dir = self.speaker_dir / "models"
         self.profile_path = self.speaker_dir / "owner_profile.json"
         self._extractor = extractor
+        self._vad = vad
         self._profile: dict | None = None
 
     @property
@@ -108,22 +255,26 @@ class SpeakerVerifier:
             self._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
         return self._extractor
 
-    def extract_embedding(
-        self, audio: np.ndarray | None, sample_rate: int = 16000
-    ) -> np.ndarray | None:
-        """Extract an L2-normalized embedding from 16 kHz mono float32 audio, or None if < 0.4s."""
-        if audio is None:
-            return None
-        arr = np.asarray(audio, dtype=np.float32).reshape(-1)
-        if arr.size == 0 or sample_rate <= 0 or (arr.size / float(sample_rate)) < MIN_SPEECH_SECONDS:
-            return None
-
+    def _compute_embedding_from_prepared(
+        self, prepared: np.ndarray, sample_rate: int = 16000
+    ) -> np.ndarray:
         extractor = self.load_extractor()
         stream = extractor.create_stream()
-        stream.accept_waveform(sample_rate, arr.tolist())
+        stream.accept_waveform(sample_rate, prepared.tolist())
         stream.input_finished()
         raw = extractor.compute(stream)
         return l2_normalize(np.asarray(raw, dtype=np.float32))
+
+    def extract_embedding(
+        self, audio: np.ndarray | None, sample_rate: int = 16000
+    ) -> np.ndarray | None:
+        """Extract an L2-normalized embedding from speech-trimmed audio, or None if < 0.35s."""
+        prepared, _raw_sec, speech_sec, _rms = preprocess_speech(
+            audio, sample_rate=sample_rate, vad=self._vad
+        )
+        if speech_sec < MIN_SPEECH_SECONDS or prepared.size == 0:
+            return None
+        return self._compute_embedding_from_prepared(prepared, sample_rate=sample_rate)
 
     def has_profile(self) -> bool:
         return self.profile_path.is_file()
@@ -134,6 +285,13 @@ class SpeakerVerifier:
         if not self.profile_path.is_file():
             return None
         data = json.loads(self.profile_path.read_text(encoding="utf-8"))
+        if int(data.get("preprocess_version", 1)) < PREPROCESS_VERSION:
+            logging.getLogger("maya").warning(
+                "Loaded legacy v1 speaker profile (preprocess_version=%s < %d). "
+                "Please re-run `uv run python -m maya.voice.speaker --enroll` so stored embeddings match speech-trimmed audio.",
+                data.get("preprocess_version", 1),
+                PREPROCESS_VERSION,
+            )
         self._profile = data
         return data
 
@@ -158,7 +316,7 @@ class SpeakerVerifier:
 
         if not embeddings:
             raise ValueError(
-                f"No valid voice samples (>= {MIN_SPEECH_SECONDS:.1f}s) were captured for enrollment."
+                f"No valid voice samples (>= {MIN_SPEECH_SECONDS:.2f}s active speech) were captured for enrollment."
             )
 
         stacked = np.stack(embeddings, axis=0)
@@ -183,6 +341,7 @@ class SpeakerVerifier:
         created_at = datetime.now(timezone.utc).isoformat()
         profile = {
             "version": 1,
+            "preprocess_version": PREPROCESS_VERSION,
             "model_name": self.model_name,
             "sample_count": len(embeddings),
             "mean_intra_cosine": round(mean_intra_cosine, 4),
@@ -199,29 +358,38 @@ class SpeakerVerifier:
 
         return {
             "model_name": self.model_name,
+            "preprocess_version": PREPROCESS_VERSION,
             "sample_count": len(embeddings),
             "mean_intra_cosine": round(mean_intra_cosine, 4),
             "created_at": created_at,
             "profile_path": str(self.profile_path),
         }
 
-    def verify(
+    def verify_detailed(
         self, audio: np.ndarray | None, sample_rate: int = 16000
-    ) -> tuple[bool, float]:
-        """Verify incoming 16 kHz audio against enrolled owner profile.
-
-        Computes cosine similarity as ``0.7 * dot(emb, centroid) + 0.3 * max_sample_dot``
-        (both L2-normalized) so the centroid captures average speaker identity while the
-        max enrollment sample check accommodates normal volume/phrasing variation.
-        """
+    ) -> VerificationResult:
+        """Verify incoming 16 kHz audio against enrolled owner profile with diagnostics."""
         logger = logging.getLogger("maya")
+        prepared, raw_sec, speech_sec, rms = preprocess_speech(
+            audio, sample_rate=sample_rate, vad=self._vad
+        )
+
         profile = self.load_profile()
         if not profile:
             logger.warning(
                 "Speaker verification skipped/rejected: no owner profile enrolled. "
                 "Run `uv run python -m maya.voice.speaker --enroll`."
             )
-            return False, 0.0
+            return VerificationResult(
+                accepted=False,
+                score=0.0,
+                centroid_score=0.0,
+                max_sample_score=0.0,
+                raw_sec=raw_sec,
+                speech_sec=speech_sec,
+                rms=rms,
+                reason="no_profile",
+            )
 
         if not self.profile_matches_model(profile):
             logger.warning(
@@ -230,12 +398,30 @@ class SpeakerVerifier:
                 profile.get("model_name"),
                 self.model_name,
             )
-            return False, 0.0
+            return VerificationResult(
+                accepted=False,
+                score=0.0,
+                centroid_score=0.0,
+                max_sample_score=0.0,
+                raw_sec=raw_sec,
+                speech_sec=speech_sec,
+                rms=rms,
+                reason="model_mismatch",
+            )
 
-        emb = self.extract_embedding(audio, sample_rate=sample_rate)
-        if emb is None:
-            return False, 0.0
+        if speech_sec < MIN_SPEECH_SECONDS or prepared.size == 0:
+            return VerificationResult(
+                accepted=False,
+                score=0.0,
+                centroid_score=0.0,
+                max_sample_score=0.0,
+                raw_sec=raw_sec,
+                speech_sec=speech_sec,
+                rms=rms,
+                reason="too_short",
+            )
 
+        emb = self._compute_embedding_from_prepared(prepared, sample_rate=sample_rate)
         centroid = l2_normalize(np.asarray(profile["centroid"], dtype=np.float32))
         centroid_score = float(np.dot(emb, centroid))
 
@@ -247,10 +433,28 @@ class SpeakerVerifier:
             )
             score = 0.7 * centroid_score + 0.3 * max_sample_score
         else:
+            max_sample_score = centroid_score
             score = centroid_score
 
         score = float(np.clip(score, -1.0, 1.0))
-        return score >= self.threshold, score
+        accepted = score >= self.threshold
+        return VerificationResult(
+            accepted=accepted,
+            score=score,
+            centroid_score=centroid_score,
+            max_sample_score=max_sample_score,
+            raw_sec=raw_sec,
+            speech_sec=speech_sec,
+            rms=rms,
+            reason="accepted" if accepted else "below_threshold",
+        )
+
+    def verify(
+        self, audio: np.ndarray | None, sample_rate: int = 16000
+    ) -> tuple[bool, float]:
+        """Verify incoming 16 kHz audio, returning ``(accepted, cosine_score)``."""
+        result = self.verify_detailed(audio, sample_rate=sample_rate)
+        return result.accepted, result.score
 
 
 def load_active_speaker_verifier(
@@ -295,9 +499,12 @@ def _run_interactive_enroll(verifier: SpeakerVerifier, samples: int) -> int:
 
     print(f"Downloading/loading speaker model ({verifier.model_name})...")
     verifier.load_extractor()
-    vad = VADRecorder(silence_sec=0.8, min_sec=MIN_SPEECH_SECONDS)
+    vad = VADRecorder(silence_sec=0.8, min_sec=0.3)
 
-    print(f"\nRecording {samples} enrollment phrases (speak naturally for ~3-5s each):")
+    print(
+        f"\nRecording {samples} enrollment phrases at normal desk distance "
+        "(mix of full wake commands and short follow-ups):"
+    )
     clips: list[np.ndarray] = []
     idx = 0
     while len(clips) < samples:
@@ -305,17 +512,24 @@ def _run_interactive_enroll(verifier: SpeakerVerifier, samples: int) -> int:
         print(f"\n[{len(clips) + 1}/{samples}] {prompt}")
         print("Listening...")
         audio = vad.record_utterance()
-        if audio is None or (audio.size / 16000.0) < 0.8:
-            print("Clip too short; please try that phrase again.")
+        _norm, raw_sec, speech_sec, rms = preprocess_speech(audio, vad=verifier._vad)
+        if audio is None or speech_sec < MIN_SPEECH_SECONDS:
+            print(
+                f"Clip had only {speech_sec:.2f}s of active speech "
+                f"(raw={raw_sec:.2f}s, need >= {MIN_SPEECH_SECONDS:.2f}s); please try again."
+            )
             continue
         clips.append(audio)
         idx += 1
-        print(f"Captured ({audio.size / 16000.0:.1f}s).")
+        print(
+            f"Captured: raw={raw_sec:.2f}s, speech={speech_sec:.2f}s, rms={rms:.3f}"
+        )
 
     summary = verifier.enroll(clips)
     print(
         f"\nEnrolled {summary['sample_count']} samples into {summary['profile_path']} "
-        f"(mean intra-speaker cosine: {summary['mean_intra_cosine']:.3f})."
+        f"(preprocess_version={summary['preprocess_version']}, "
+        f"mean intra-speaker cosine: {summary['mean_intra_cosine']:.3f})."
     )
     print("Set SPEAKER_VERIFY=yes in .env when ready to enable voice gating.")
     return 0
@@ -329,8 +543,9 @@ def _run_interactive_verify_test(verifier: SpeakerVerifier, trials: int) -> int:
         return 1
 
     verifier.load_extractor()
-    vad = VADRecorder(silence_sec=0.8, min_sec=MIN_SPEECH_SECONDS)
+    vad = VADRecorder(silence_sec=0.8, min_sec=0.3)
     accepted = 0
+    scores: list[float] = []
     print(
         f"\nRunning {trials} live verification trials "
         f"(model={verifier.model_name}, threshold={verifier.threshold:.2f}). Press Ctrl+C to stop."
@@ -341,20 +556,35 @@ def _run_interactive_verify_test(verifier: SpeakerVerifier, trials: int) -> int:
         if audio is None:
             print("Too short / silent; skipped.")
             continue
-        ok, score = verifier.verify(audio)
-        verdict = "ACCEPTED" if ok else "REJECTED"
-        if ok:
+        res = verifier.verify_detailed(audio)
+        verdict = "ACCEPTED" if res.accepted else "REJECTED"
+        if res.accepted:
             accepted += 1
-        print(f"{verdict} | cosine={score:.3f} (threshold={verifier.threshold:.2f})")
+        if res.reason != "too_short":
+            scores.append(res.score)
+        print(
+            f"{verdict} | cosine={res.score:.3f} (threshold={verifier.threshold:.2f}) | "
+            f"centroid={res.centroid_score:.3f}, max_sample={res.max_sample_score:.3f}, "
+            f"raw_sec={res.raw_sec:.2f}s, speech_sec={res.speech_sec:.2f}s, "
+            f"rms={res.rms:.3f}, reason={res.reason}"
+        )
 
     print(f"\nSummary: {accepted}/{trials} trials accepted.")
+    if scores:
+        arr = np.asarray(scores, dtype=np.float32)
+        print(
+            f"Score stats (n={len(scores)}): "
+            f"min={float(np.min(arr)):.3f}, "
+            f"median={float(np.median(arr)):.3f}, "
+            f"max={float(np.max(arr)):.3f}"
+        )
     return 0
 
 
 def parse_speaker_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Maya Speaker Verification Manager")
     parser.add_argument("--enroll", action="store_true", help="Enroll owner voice samples.")
-    parser.add_argument("--samples", type=int, default=6, help="Number of enrollment samples (default: 6).")
+    parser.add_argument("--samples", type=int, default=8, help="Number of enrollment samples (default: 8).")
     parser.add_argument(
         "--verify-test",
         action="store_true",
@@ -383,6 +613,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(
                 f"Enrolled: model={profile.get('model_name')}, "
+                f"preprocess_version={profile.get('preprocess_version', 1)}, "
                 f"samples={profile.get('sample_count')}, "
                 f"consistency={profile.get('mean_intra_cosine')}, "
                 f"created={profile.get('created_at')}, "

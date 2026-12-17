@@ -38,13 +38,17 @@ _TIMER_RE = re.compile(
     r"(?:\s+(?:called|named|for)\s+(.+))?$"
 )
 _SET_VOL_RE = re.compile(
-    r"^(?:set|change|put)\s+(?:the\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*%?$"
+    r"^(?:set|change|put|adjust|edges?)\s+(?:the\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*%?$"
 )
 _ADJ_VOL_RE = re.compile(
     r"^(?:turn\s+(?:the\s+)?volume\s+(up|down)"
     r"|volume\s+(up|down)"
     r"|(increase|raise|decrease|lower)\s+(?:the\s+)?volume)"
-    r"(?:\s+by\s+(\d{1,3}))?$"
+    r"(?:\s+(?:by\s+)?(\d{1,3})\s*(?:%|percent)?)?$"
+)
+_REL_PCT_VOL_RE = re.compile(
+    r"^(?:(\d{1,3})\s*(?:%|percent)\s+(less|lower|quieter|down|more|louder|up|higher)"
+    r"|(lower|decrease|reduce|turn\s+down|raise|increase|turn\s+up)\s+(?:by\s+)?(\d{1,3})\s*(?:%|percent)?)$"
 )
 _SET_BRI_RE = re.compile(
     r"^(?:set|change|put)\s+(?:the\s+)?(?:screen\s+)?brightness\s+(?:to\s+)?(\d{1,3})\s*%?$"
@@ -115,6 +119,19 @@ def match_fast_route(text: str) -> tuple[str, dict] | None:
         direction = m.group(1) or m.group(2) or m.group(3)
         step = int(m.group(4) or 10)
         sign = -1 if direction in ("down", "decrease", "lower") else 1
+        return ("adjust_volume", {"delta": sign * step})
+    if m := re.fullmatch(_REL_PCT_VOL_RE, cmd):
+        if m.group(1) is not None:
+            step = int(m.group(1))
+            direction = m.group(2)
+        else:
+            direction = m.group(3)
+            step = int(m.group(4))
+        sign = (
+            -1
+            if direction in ("less", "lower", "quieter", "down", "decrease", "reduce", "turn down")
+            else 1
+        )
         return ("adjust_volume", {"delta": sign * step})
     if m := re.fullmatch(_MUTE_RE, cmd):
         return ("mute_volume", {"mute": m.group(1) == "mute"})
